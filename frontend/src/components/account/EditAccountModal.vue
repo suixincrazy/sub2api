@@ -3717,6 +3717,7 @@ interface TempUnschedRuleForm {
 const submitting = ref(false)
 const editBaseUrl = ref('https://api.anthropic.com')
 const editApiKey = ref('')
+const savedApiKey = ref('')
 // api_key 编辑框回填状态：showApiKey 控制明文/掩码，apiKeyPrefilled 表示当前值来自
 // 后端回填（用于提示文案区分"已回填"与"留空即保留"），apiKeyLoading 是取原文的进行中标记。
 // apiKeyLoadToken 用于丢弃切换账号后才返回的过期响应。
@@ -4604,11 +4605,12 @@ const upstreamGroupSource = computed(() => {
   const account = props.account
   if (!account) return null
   const apiKey = editApiKey.value.trim()
+  if (billingBaseUrl.value === savedBillingBaseUrl.value && form.proxy_id === account.proxy_id &&
+      (!apiKey || apiKey === savedApiKey.value)) {
+    return { account_id: account.id }
+  }
   if (apiKey && billingBaseUrl.value) {
     return { platform: account.platform, base_url: billingBaseUrl.value, api_key: apiKey, proxy_id: form.proxy_id }
-  }
-  if (billingBaseUrl.value === savedBillingBaseUrl.value && form.proxy_id === account.proxy_id && !apiKey) {
-    return { account_id: account.id }
   }
   return null
 })
@@ -5140,6 +5142,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     selectedErrorCodes.value = []
   }
   editApiKey.value = ''
+  savedApiKey.value = ''
   showApiKey.value = false
   apiKeyPrefilled.value = false
   savedBillingBaseUrl.value = billingBaseUrl.value
@@ -5162,6 +5165,7 @@ async function loadExistingApiKey(account: Account): Promise<void> {
     }
     const key = revealed.credentials?.api_key
     if (typeof key === 'string' && key !== '') {
+      savedApiKey.value = key.trim()
       editApiKey.value = key
       apiKeyPrefilled.value = true
     }

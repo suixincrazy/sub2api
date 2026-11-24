@@ -7,9 +7,10 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode } = vi.hoisted(() => ({
+const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, getCredentialsMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
+  getCredentialsMock: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   authIsSimpleMode: { value: true }
 }))
@@ -35,6 +36,7 @@ vi.mock('@/api/admin', () => ({
     accounts: {
       update: updateAccountMock,
       previewUpstreamGroup,
+      getCredentials: getCredentialsMock,
       checkMixedChannelRisk: checkMixedChannelRiskMock
     },
     settings: {
@@ -335,6 +337,7 @@ function mountModal(account = buildAccount(), renderGroupSelector = false) {
 describe('EditAccountModal', () => {
   beforeEach(() => {
     authIsSimpleMode.value = true
+    getCredentialsMock.mockReset().mockResolvedValue({ credentials: {} })
   })
 
   afterEach(() => vi.useRealTimers())
@@ -357,6 +360,43 @@ describe('EditAccountModal', () => {
     await sync.trigger('click')
     expect(previewUpstreamGroup).toHaveBeenLastCalledWith({
       platform: 'openai', base_url: 'https://new-relay.example', api_key: 'replacement-key', proxy_id: null
+    }, expect.anything())
+    wrapper.unmount()
+  })
+
+  it('keeps saved connection headers when the API key is automatically prefilled', async () => {
+    const account = buildAccount()
+    account.credentials_status = { has_api_key: true }
+    account.credentials.header_overrides_enabled = true
+    account.credentials.header_overrides = { 'x-relay-token': 'saved-relay-token' }
+    getCredentialsMock.mockResolvedValue({ credentials: { api_key: 'saved-key' } })
+    previewUpstreamGroup.mockResolvedValue({ name: 'Upstream group' })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const key = wrapper.get<HTMLInputElement>('input[type="password"]')
+    const sync = wrapper.getComponent({ name: 'UpstreamGroupSyncButton' }).get('button')
+    expect(key.element.value).toBe('saved-key')
+    await sync.trigger('click')
+    await flushPromises()
+    expect(previewUpstreamGroup).toHaveBeenLastCalledWith({ account_id: account.id }, expect.anything())
+
+    await key.setValue('replacement-key')
+    await sync.trigger('click')
+    await flushPromises()
+    expect(previewUpstreamGroup).toHaveBeenLastCalledWith({
+      platform: 'openai', base_url: 'https://api.openai.com', api_key: 'replacement-key', proxy_id: null
+    }, expect.anything())
+
+    await key.setValue('saved-key')
+    await sync.trigger('click')
+    await flushPromises()
+    expect(previewUpstreamGroup).toHaveBeenLastCalledWith({ account_id: account.id }, expect.anything())
+
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://new-relay.example')
+    await sync.trigger('click')
+    await flushPromises()
+    expect(previewUpstreamGroup).toHaveBeenLastCalledWith({
+      platform: 'openai', base_url: 'https://new-relay.example', api_key: 'saved-key', proxy_id: null
     }, expect.anything())
     wrapper.unmount()
   })
