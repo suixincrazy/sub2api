@@ -367,7 +367,7 @@ describe('EditAccountModal', () => {
   it('keeps saved connection headers when the API key is automatically prefilled', async () => {
     const account = buildAccount()
     account.credentials_status = { has_api_key: true }
-    account.credentials.header_overrides_enabled = true
+    account.credentials.header_override_enabled = true
     account.credentials.header_overrides = { 'x-relay-token': 'saved-relay-token' }
     getCredentialsMock.mockResolvedValue({ credentials: { api_key: 'saved-key' } })
     previewUpstreamGroup.mockResolvedValue({ name: 'Upstream group' })
