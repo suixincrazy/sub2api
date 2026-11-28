@@ -74,6 +74,22 @@ func TestPairCodexContextCallOutputsKeepsIDEContextInToolRole(t *testing.T) {
 	require.True(t, service.AnalyzeToolCallOutputContextCoverageBytes(got).ContextCoversAllCallIDs)
 }
 
+func TestPairCodexContextCallOutputsKeepsTerminalContextInToolRole(t *testing.T) {
+	body := codexContextBody(`{"type":"function_call_output","namespace":"agent","name":"terminal_\u0069nfo","output":"  current directory: /workspace\n\t"}`, codexUserItem)
+	got, paired := pairCodexContextCallOutputs(body)
+	require.Equal(t, 1, paired)
+	input := gjson.GetBytes(got, "input").Array()
+	require.Len(t, input, 3)
+	require.Equal(t, "terminal_info", input[0].Get("name").String())
+	require.Equal(t, "function_call_output", input[1].Get("type").String())
+	require.Equal(t, "  current directory: /workspace\n\t", input[1].Get("output").String())
+	require.Equal(t, input[0].Get("call_id").String(), input[1].Get("call_id").String())
+	require.True(t, service.AnalyzeToolCallOutputContextCoverageBytes(got).ContextCoversAllCallIDs)
+	again, pairedAgain := pairCodexContextCallOutputs(got)
+	require.Zero(t, pairedAgain)
+	require.Equal(t, got, again)
+}
+
 func TestPairCodexContextCallOutputsDeterministicAndIdempotent(t *testing.T) {
 	body := codexContextBody(codexOpenPageItem, codexSelectedPageItem, codexUserItem)
 	first, paired := pairCodexContextCallOutputs(body)

@@ -45,7 +45,7 @@ func (s *GeminiMessagesCompatService) handleUpstreamTransportError(ctx context.C
 		return err
 	}
 
-	if classifyUpstreamTransportError(err).Persistent {
+	if classifyUpstreamTransportError(err) != upstreamTransportTransient {
 		logUpstreamTransportPersistentFault("service.gemini", "gateway.upstream_transport_error_persistent", account, safeErr)
 	}
 
