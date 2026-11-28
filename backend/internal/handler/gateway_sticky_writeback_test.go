@@ -153,6 +153,7 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 			// profitGate installs the group profit gate, which makes the request
 			// write the admitted account eagerly and skip a different binding.
 			profitGate bool
+			directSlot bool
 			// readErr fails the binding lookup at request start.
 			readErr bool
 			during  func(*stickyWritebackCache)
@@ -190,6 +191,20 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				during: func(c *stickyWritebackCache) { c.accountID = 9499; c.accountID = 9401 },
 			},
 			{
+				name: "direct slot missing binding failover", failover: true, directSlot: true,
+				wantSeen: []int64{9401, 9499}, wantWrites: 1, checkFinal: true, wantFinal: 9499, wantSecondLookup: 9499,
+			},
+			{
+				name: "direct slot rebound during failover", failover: true, directSlot: true, rebindOnServe: true,
+				wantSeen: []int64{9401, 9499}, checkFinal: true, wantFinal: 9401,
+				during: func(c *stickyWritebackCache) { c.accountID = 9401 },
+			},
+			{
+				name: "direct slot third account during failover", failover: true, directSlot: true, rebindOnServe: true,
+				wantSeen: []int64{9401, 9499}, checkFinal: true, wantFinal: 9455,
+				during: func(c *stickyWritebackCache) { c.accountID = 9455 },
+			},
+			{
 				// K1: the key starts missing, the request writes the admitted
 				// account A, A fails over to B. The key must end on B instead of
 				// keeping the account that just failed.
@@ -202,6 +217,14 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 			},
 			{
 				name: "profit gate bound to the failed account", bound: 9401, failover: true, profitGate: true,
+				wantSeen: []int64{9401, 9499}, wantWrites: 0, checkFinal: true, wantFinal: 9401, wantSecondLookup: 9401,
+			},
+			{
+				name: "direct slot preserves initial binding", bound: 9401, failover: true, directSlot: true,
+				wantSeen: []int64{9401, 9499}, wantWrites: 0, checkFinal: true, wantFinal: 9401, wantSecondLookup: 9401,
+			},
+			{
+				name: "direct slot preserves unread initial binding", bound: 9401, readErr: true, failover: true, directSlot: true,
 				wantSeen: []int64{9401, 9499}, wantWrites: 0, checkFinal: true, wantFinal: 9401, wantSecondLookup: 9401,
 			},
 			{
@@ -319,10 +342,14 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				}
 				upstream := &stickyWritebackUpstream{responses: responses}
 				cfg := &config.Config{RunMode: config.RunModeSimple}
+				var concurrency *service.ConcurrencyService
+				if tt.directSlot {
+					concurrency = service.NewConcurrencyService(&fakeConcurrencyCache{})
+				}
 				snapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: []*service.Account{account, other, third}}, nil, nil, nil, nil)
 				gw := service.NewGatewayService(
 					nil, &fakeGroupRepo{group: group}, nil, nil, nil, nil, nil, cache, cfg,
-					snapshot, nil, service.NewBillingService(cfg, nil), nil, nil, nil, upstream,
+					snapshot, concurrency, service.NewBillingService(cfg, nil), nil, nil, nil, upstream,
 					&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 				)
 				billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
