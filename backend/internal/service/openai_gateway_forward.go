@@ -27,12 +27,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		MarkCodexHistoryFilterBlocked(c)
 		return nil, err
 	}
+	// Share the single reset retry across all 429 attempts for this forwarding call.
+	connectionResetRetryUsed := false
 	return retryUpstream429(ctx, c, account, func(ctx context.Context) (*OpenAIForwardResult, error) {
-		return s.forwardOnce(ctx, c, account, body)
+		return s.forwardOnce(ctx, c, account, body, &connectionResetRetryUsed)
 	})
 }
 
-func (s *OpenAIGatewayService) forwardOnce(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) forwardOnce(ctx context.Context, c *gin.Context, account *Account, body []byte, connectionResetRetryUsed *bool) (*OpenAIForwardResult, error) {
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
@@ -1112,6 +1114,10 @@ func (s *OpenAIGatewayService) forwardOnce(ctx context.Context, c *gin.Context, 
 
 		// Send request
 		upstreamStart := time.Now()
+		// Snapshot the client-visible byte count before the attempt so the reset
+		// retry below can prove this attempt wrote nothing (keepalive comments are
+		// excluded, matching the first-output failover accounting).
+		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
@@ -1131,6 +1137,17 @@ func (s *OpenAIGatewayService) forwardOnce(ctx context.Context, c *gin.Context, 
 			}
 			if headerGuard != nil {
 				headerGuard.close()
+			}
+			// #8933: a reset/EOF on the established upstream connection failed this
+			// request before the first client byte. The same account is still healthy
+			// (the shared connection died), so replay once on a fresh connection
+			// instead of turning the incident into an account failure / 502.
+			if !*connectionResetRetryUsed && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
+				c, upstreamReq, ctx, attemptOutputSizeBefore, isOpenAIUpstreamConnectionResetError(err),
+			) {
+				*connectionResetRetryUsed = true
+				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying once on the same account after upstream connection reset before any client output (account: %s): %v", account.Name, err)
+				continue
 			}
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
 			// a failover so the handler switches to a healthy account, and temporarily
@@ -1288,6 +1305,21 @@ func (s *OpenAIGatewayService) forwardOnce(ctx context.Context, c *gin.Context, 
 		if reqStream {
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if err != nil {
+				// #8933: the upstream stream was reset after the connection was
+				// established but before any byte reached the client. Replay once on
+				// the same account; the reset is a transport incident, not an account
+				// failure, so no failover/health bookkeeping is involved.
+				var resetFailoverErr *UpstreamFailoverError
+				if !*connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
+					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
+				) {
+					*connectionResetRetryUsed = true
+					if resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying once on the same account after upstream stream connection reset before any client output (account: %s): %v", account.Name, err)
+					continue
+				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,

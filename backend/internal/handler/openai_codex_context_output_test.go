@@ -90,6 +90,36 @@ func TestPairCodexContextCallOutputsKeepsTerminalContextInToolRole(t *testing.T)
 	require.Equal(t, got, again)
 }
 
+func TestPairCodexContextCallOutputsNewAgentContextsKeepToolRole(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		output string
+	}{
+		{name: "browser_tabs", output: "  [{\"id\":\"tab_1\",\"title\":\"Example\"}]\n"},
+		{name: "new_context_from_future_codex", output: "<untrusted_content>context</untrusted_content>"},
+		{name: "untrusted_content", output: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := codexContextBody(`{"type":"function_call_output","namespace":"agent","name":`+mustJSON(t, tt.name)+`,"output":`+mustJSON(t, tt.output)+`}`, codexUserItem)
+			got, paired := pairCodexContextCallOutputs(body)
+			require.Equal(t, 1, paired)
+			input := gjson.GetBytes(got, "input").Array()
+			require.Len(t, input, 3)
+			require.Equal(t, "function_call", input[0].Get("type").String())
+			require.Equal(t, tt.name, input[0].Get("name").String())
+			require.Equal(t, "agent", input[0].Get("namespace").String())
+			require.Equal(t, "function_call_output", input[1].Get("type").String())
+			require.False(t, input[1].Get("role").Exists())
+			require.Equal(t, tt.output, input[1].Get("output").String())
+			require.Equal(t, input[0].Get("call_id").String(), input[1].Get("call_id").String())
+			require.True(t, service.AnalyzeToolCallOutputContextCoverageBytes(got).ContextCoversAllCallIDs)
+			again, pairedAgain := pairCodexContextCallOutputs(got)
+			require.Zero(t, pairedAgain)
+			require.Equal(t, got, again)
+		})
+	}
+}
+
 func TestPairCodexContextCallOutputsDeterministicAndIdempotent(t *testing.T) {
 	body := codexContextBody(codexOpenPageItem, codexSelectedPageItem, codexUserItem)
 	first, paired := pairCodexContextCallOutputs(body)
