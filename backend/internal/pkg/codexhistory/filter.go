@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const Version = 5
+const Version = 6
 const MaxBodySize int64 = 64 << 20
 
 type enabledKey struct{}
@@ -130,8 +130,8 @@ func Filter(body []byte) (Result, error) {
 	return result, err
 }
 
-// Some custom providers store visible agent text in encrypted_content parts.
-// Opaque agent payloads carry task/result content, so retain them losslessly.
+// Some providers put plaintext here; actual ciphertext cannot cross accounts.
+// Keep opaque task/result bytes as labeled text instead of dropping the payload.
 func normalizeAgentTextContent(item map[string]json.RawMessage) int {
 	if !isArray(item["content"]) {
 		return 0
@@ -145,11 +145,11 @@ func normalizeAgentTextContent(item map[string]json.RawMessage) int {
 			continue
 		}
 		text := stringValue(part["encrypted_content"])
+		part["text"] = part["encrypted_content"]
 		if opaqueAgentContent(text) {
-			continue
+			part["text"], _ = json.Marshal("[Encrypted agent payload preserved as opaque text for portable history; plaintext is unavailable. Ask the sender for a plaintext resend if needed.]\n" + text)
 		}
 		part["type"] = json.RawMessage(`"input_text"`)
-		part["text"] = part["encrypted_content"]
 		delete(part, "encrypted_content")
 		parts[i], _ = json.Marshal(part)
 		count++
@@ -165,7 +165,7 @@ func opaqueAgentContent(text string) bool {
 	if strings.HasPrefix(text, "gAAAA") {
 		return true
 	}
-	// Preserve unknown encoded tokens instead of guessing they are visible text.
+	// Label unknown encoded tokens rather than treating them as visible text.
 	return len(text) >= 64 && strings.IndexFunc(text, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-/+=.:", r))
 	}) == -1

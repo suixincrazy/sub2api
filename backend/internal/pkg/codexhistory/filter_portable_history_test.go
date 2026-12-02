@@ -61,11 +61,17 @@ func TestFilterPortableHistoryAgentEncryptedPayload(t *testing.T) {
 	result, err := Filter(body)
 	require.NoError(t, err)
 	require.NotContains(t, string(result.Body), "amsg_foreign")
-	require.Contains(t, string(result.Body), `"type":"encrypted_content"`)
+	require.NotContains(t, string(result.Body), `"type":"encrypted_content"`, "foreign agent ciphertext must not enter the upstream decryption path")
 	require.Contains(t, string(result.Body), "gAAAAAB-test-encrypted-agent-payload", "encrypted agent task/result content is not discardable reasoning")
+	require.Contains(t, string(result.Body), "plaintext is unavailable")
 	require.Contains(t, string(result.Body), "Agent reply:")
 	require.Zero(t, result.RemovedReasoningItems)
 	require.Equal(t, 1, result.RemovedItemIDs)
+	require.Equal(t, 1, result.NormalizedAgentTextParts)
+	again, err := Filter(result.Body)
+	require.NoError(t, err)
+	require.JSONEq(t, string(result.Body), string(again.Body))
+	require.Zero(t, again.NormalizedAgentTextParts)
 }
 
 func TestFilterPortableHistoryToolSearchIDs(t *testing.T) {
@@ -87,7 +93,9 @@ func TestFilterPortableHistoryOpaqueAgentTokensAndPlaintext(t *testing.T) {
 			require.NoError(t, err)
 			result, err := Filter(body)
 			require.NoError(t, err)
-			require.Zero(t, result.NormalizedAgentTextParts)
+			require.Equal(t, 1, result.NormalizedAgentTextParts)
+			require.NotContains(t, string(result.Body), "encrypted_content")
+			require.Contains(t, string(result.Body), "plaintext is unavailable")
 			require.Contains(t, string(result.Body), value)
 		})
 	}

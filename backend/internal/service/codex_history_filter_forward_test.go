@@ -60,6 +60,10 @@ func TestCodexHistoryFilterSurvivesAccountTransformsAndRetries(t *testing.T) {
 								require.Equal(t, "input_text", item.Get("content.1.type").String())
 								require.Equal(t, "Portable agent result.", item.Get("content.1.text").String())
 								require.False(t, item.Get("content.1.encrypted_content").Exists())
+								require.Equal(t, "input_text", item.Get("content.2.type").String())
+								require.Contains(t, item.Get("content.2.text").String(), "gAAAAAB-foreign-agent-ciphertext")
+								require.Contains(t, item.Get("content.2.text").String(), "plaintext is unavailable")
+								require.False(t, item.Get("content.2.encrypted_content").Exists())
 							}
 						}
 						require.True(t, sawDeclaration, "tool declarations survive with portable IDs stripped")
@@ -82,7 +86,7 @@ func TestCodexHistoryFilterSurvivesAccountTransformsAndRetries(t *testing.T) {
 					c, _ := newTransportFailoverTestContext(t)
 					ctx := codexhistory.WithEnabled(context.Background())
 					c.Request = c.Request.WithContext(ctx)
-					body := []byte(`{"model":"gpt-5.4","instructions":"test","store":true,"stream":false,"reasoning":{"effort":"xhigh"},"include":["reasoning.encrypted_content"],"input":[{"type":"additional_tools","id":"at_00112233-4455-4677-8899-aabbccddeeff","role":"developer","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]},{"type":"message","id":"old-message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"reasoning","encrypted_content":"foreign-ciphertext"},{"type":"web_search_call","id":"ws_foreign","status":"completed","action":{"type":"search","query":"release notes"}},{"type":"agent_message","id":"amsg_foreign","author":"/root/review","recipient":"/root","content":[{"type":"input_text","text":"Result: "},{"type":"encrypted_content","encrypted_content":"Portable agent result."}]}]}`)
+					body := []byte(`{"model":"gpt-5.4","instructions":"test","store":true,"stream":false,"reasoning":{"effort":"xhigh"},"include":["reasoning.encrypted_content"],"input":[{"type":"additional_tools","id":"at_00112233-4455-4677-8899-aabbccddeeff","role":"developer","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]},{"type":"message","id":"old-message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"reasoning","encrypted_content":"foreign-ciphertext"},{"type":"web_search_call","id":"ws_foreign","status":"completed","action":{"type":"search","query":"release notes"}},{"type":"agent_message","id":"amsg_foreign","author":"/root/review","recipient":"/root","content":[{"type":"input_text","text":"Result: "},{"type":"encrypted_content","encrypted_content":"Portable agent result."},{"type":"encrypted_content","encrypted_content":"gAAAAAB-foreign-agent-ciphertext"}]}]}`)
 					_, err := svc.Forward(ctx, c, account, body)
 					require.NoError(t, err)
 					require.Equal(t, 2, upstream.calls, "retain the gateway's existing 429 retry policy")
