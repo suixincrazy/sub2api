@@ -24,6 +24,7 @@ const (
 	CompositeRouteSourceExplicit = "route"
 	CompositeRouteSourceDetector = "detector"
 	CompositeRouteSourceAccount  = "account_model"
+	CompositeRouteSourceMessages = "account_messages"
 )
 
 // CompositeModelOwnership identifies the concrete provider that exposes a
@@ -32,6 +33,9 @@ type CompositeModelOwnership struct {
 	TargetPlatform string
 	Matched        bool
 	Ambiguous      bool
+	// MessagesCompatible allows the Messages gateway to select across the two
+	// native protocols it can forward without changing account credentials.
+	MessagesCompatible bool
 	// OpenAIGatewayOAuthClaimed 表示声明方中含 OpenAI 网关族平台的 OAuth /
 	// setup-token 凭据。歧义请求无法解析平台，会落到默认的 Anthropic 网关
 	// handler：Anthropic / Gemini / Antigravity 的 OAuth 在那里有原生或兼容

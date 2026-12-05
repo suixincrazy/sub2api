@@ -1757,6 +1757,9 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		ownership.Matched = true
 	} else if len(platforms) > 1 {
 		ownership.Ambiguous = true
+		_, anthropic := platforms[PlatformAnthropic]
+		_, gemini := platforms[PlatformGemini]
+		ownership.MessagesCompatible = len(platforms) == 2 && anthropic && gemini
 	}
 
 	if s.modelsListCache != nil {

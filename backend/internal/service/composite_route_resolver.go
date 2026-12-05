@@ -139,6 +139,13 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 				return decision, fmt.Errorf("resolve account model ownership: %w", err)
 			}
 		} else if ownership.Ambiguous {
+			if endpoint == CompositeRouteEndpointMessages && ownership.MessagesCompatible {
+				return CompositeRouteDecision{
+					Matched: true, Source: CompositeRouteSourceMessages, GroupID: groupID,
+					PublicModel: model, TargetPlatform: PlatformAnthropic,
+					UpstreamModel: model, Endpoint: endpoint,
+				}, nil
+			}
 			decision.Reason = CompositeRouteReasonAmbiguous
 			// 未解析的请求由下游 handler 按模型名前缀兜底选平台；只有兜底落在
 			// OpenAI 网关族时，OpenAI 网关 OAuth 声明方才会被误送进 Anthropic 管线。

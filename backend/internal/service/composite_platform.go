@@ -34,11 +34,18 @@ func ResolvedTargetPlatformFromContext(ctx context.Context) (string, bool) {
 	return platform, true
 }
 
+type compositeMessagesGroupKey struct{}
+
 func WithCompositeRouteDecision(ctx context.Context, decision CompositeRouteDecision) context.Context {
 	if ctx == nil || !decision.Matched {
 		return ctx
 	}
 	ctx = WithResolvedTargetPlatform(ctx, decision.TargetPlatform)
+	if decision.Source == CompositeRouteSourceMessages {
+		if _, exists := ctx.Value(compositeMessagesGroupKey{}).(int64); !exists {
+			ctx = context.WithValue(ctx, compositeMessagesGroupKey{}, decision.GroupID)
+		}
+	}
 	if model := strings.TrimSpace(decision.UpstreamModel); model != "" {
 		ctx = context.WithValue(ctx, ctxkey.ResolvedUpstreamModel, model)
 	}
@@ -49,6 +56,18 @@ func WithCompositeRouteDecision(ctx context.Context, decision CompositeRouteDeci
 		ctx = context.WithValue(ctx, ctxkey.CompositeRouteSource, source)
 	}
 	return ctx
+}
+
+func compositeMessagesSchedulingEnabled(ctx context.Context, groupID *int64) bool {
+	if ctx == nil || groupID == nil || *groupID <= 0 {
+		return false
+	}
+	if forced, _ := ctx.Value(ctxkey.ForcePlatform).(string); forced != "" {
+		return false
+	}
+	source, _ := CompositeRouteSourceFromContext(ctx)
+	routedGroupID, _ := ctx.Value(compositeMessagesGroupKey{}).(int64)
+	return source == CompositeRouteSourceMessages && routedGroupID == *groupID
 }
 
 // RewriteCompositeRequestModel puts a composite route's upstream model into the
