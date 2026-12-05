@@ -1333,6 +1333,7 @@ func (s *AccountTestService) buildGeminiUpstreamModelsRequest(ctx context.Contex
 			return nil, newUpstreamModelSyncConfigError("No Gemini API key is available", nil)
 		}
 		req.Header.Set("x-goog-api-key", apiKey)
+		account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	case AccountTypeOAuth:
 		if strings.TrimSpace(account.GetCredential("project_id")) != "" {
 			return nil, newUpstreamModelSyncUnsupportedError("Gemini Code Assist model listing is not supported by this sync button", nil)

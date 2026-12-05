@@ -185,11 +185,14 @@ describe('openCodeGo protocol rules', () => {
 })
 
 describe('isHeaderOverrideCapable', () => {
-  it('anthropic/openai only support apikey accounts', () => {
+  it('anthropic/openai/gemini only support apikey accounts', () => {
     expect(isHeaderOverrideCapable('anthropic', 'apikey')).toBe(true)
     expect(isHeaderOverrideCapable('openai', 'apikey')).toBe(true)
+    expect(isHeaderOverrideCapable('gemini', 'apikey')).toBe(true)
     expect(isHeaderOverrideCapable('anthropic', 'oauth')).toBe(false)
     expect(isHeaderOverrideCapable('openai', 'oauth')).toBe(false)
+    expect(isHeaderOverrideCapable('gemini', 'oauth')).toBe(false)
+    expect(isHeaderOverrideCapable('gemini', 'service_account')).toBe(false)
   })
 
   it('kimi/zhipu/deepseek only support apikey accounts', () => {
@@ -206,7 +209,6 @@ describe('isHeaderOverrideCapable', () => {
   })
 
   it('other platforms are not supported', () => {
-    expect(isHeaderOverrideCapable('gemini', 'apikey')).toBe(false)
     expect(isHeaderOverrideCapable('antigravity', 'apikey')).toBe(false)
     expect(isHeaderOverrideCapable('', 'apikey')).toBe(false)
   })
