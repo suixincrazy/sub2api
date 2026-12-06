@@ -402,7 +402,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if !compatPromptCacheTenantIsolated {
 			sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
 		}
-		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+		sessionUUID := generateSessionUUID(sessionKey)
+		upstreamReq.Header.Set("session_id", sessionUUID)
+		if (c == nil || strings.TrimSpace(c.GetHeader("session-id")) == "") && strings.TrimSpace(upstreamReq.Header.Get("session-id")) != "" {
+			upstreamReq.Header.Set("session-id", sessionUUID)
+		}
 	}
 
 	// 7. Send request

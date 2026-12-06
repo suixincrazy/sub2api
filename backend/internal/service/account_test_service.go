@@ -949,7 +949,8 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// Set common headers
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	applyOpenAICodexProbeHeaders(req.Header)
+	probeCacheKey, _ := payload["prompt_cache_key"].(string)
+	applyOpenAICodexProbeHeadersWithSession(req.Header, probeCacheKey)
 	if credentialAccount.IsOpenAIAgentIdentity() {
 		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
 		if authErr != nil {
@@ -2326,6 +2327,9 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 	}
 	probeSessionID := compactProbeSessionID(account.ID)
+	req.Header.Set("session-id", probeSessionID)
+	req.Header.Set("thread-id", probeSessionID)
+	req.Header.Set("X-Codex-Window-ID", probeSessionID+":0")
 	req.Header.Set("Session_ID", probeSessionID)
 	req.Header.Set("Conversation_ID", probeSessionID)
 

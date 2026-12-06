@@ -36,6 +36,13 @@ func TestCodexHistoryFilterSurvivesAccountTransformsAndRetries(t *testing.T) {
 					rl := NewRateLimitService(repo, nil, cfg, nil, nil)
 					upstream := &retry429Upstream{t: t, repo: repo, accountID: account.ID}
 					upstream.respond = func(attempt int, request *http.Request) *http.Response {
+						require.NotEmpty(t, request.Header.Get("session-id"), "Codex session-id header must survive history filtering")
+						require.NotEmpty(t, request.Header.Get("thread-id"), "Codex thread-id header must survive history filtering")
+						require.NotEmpty(t, request.Header.Get("x-codex-window-id"), "Codex window header must survive history filtering")
+						if kind == AccountTypeAPIKey {
+							require.Equal(t, "11111111-2222-4333-8444-555555555555", request.Header.Get("session-id"))
+							require.Equal(t, "66666666-7777-4888-8999-aaaaaaaaaaaa", request.Header.Get("thread-id"))
+						}
 						body, err := io.ReadAll(request.Body)
 						require.NoError(t, err)
 						require.Equal(t, gjson.False, gjson.GetBytes(body, "store").Type)
@@ -84,6 +91,11 @@ func TestCodexHistoryFilterSurvivesAccountTransformsAndRetries(t *testing.T) {
 					svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream, rateLimitService: rl}
 					rl.SetAccountRuntimeBlocker(svc)
 					c, _ := newTransportFailoverTestContext(t)
+					c.Request.Header.Set("originator", "Codex Desktop")
+					c.Request.Header.Set("user-agent", "Codex Desktop/0.174.0 (Windows 10.0.19045; x86_64) dumb (codex_desktop; 26.1201.41126)")
+					c.Request.Header.Set("session-id", "11111111-2222-4333-8444-555555555555")
+					c.Request.Header.Set("thread-id", "66666666-7777-4888-8999-aaaaaaaaaaaa")
+					c.Request.Header.Set("x-codex-window-id", "66666666-7777-4888-8999-aaaaaaaaaaaa:0")
 					ctx := codexhistory.WithEnabled(context.Background())
 					c.Request = c.Request.WithContext(ctx)
 					body := []byte(`{"model":"gpt-5.4","instructions":"test","store":true,"stream":false,"reasoning":{"effort":"xhigh"},"include":["reasoning.encrypted_content"],"input":[{"type":"additional_tools","id":"at_00112233-4455-4677-8899-aabbccddeeff","role":"developer","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]},{"type":"message","id":"old-message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"reasoning","encrypted_content":"foreign-ciphertext"},{"type":"web_search_call","id":"ws_foreign","status":"completed","action":{"type":"search","query":"release notes"}},{"type":"agent_message","id":"amsg_foreign","author":"/root/review","recipient":"/root","content":[{"type":"input_text","text":"Result: "},{"type":"encrypted_content","encrypted_content":"Portable agent result."},{"type":"encrypted_content","encrypted_content":"gAAAAAB-foreign-agent-ciphertext"}]}]}`)

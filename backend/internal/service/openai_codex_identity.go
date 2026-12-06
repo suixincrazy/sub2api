@@ -8,7 +8,9 @@ import (
 	"sync/atomic"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
 
 // codexUpstreamMinVersion 上游 /backend-api/codex 接受的最低 version 头：
@@ -195,11 +197,80 @@ func ensureCodexIdentityHeaders(h http.Header) {
 
 // applyOpenAICodexProbeHeaders 为合成探测请求补齐 Codex 身份和引擎指纹。
 func applyOpenAICodexProbeHeaders(h http.Header) {
+	applyOpenAICodexProbeHeadersWithSession(h, "")
+}
+
+// applyOpenAICodexProbeHeadersWithSession 使用指定会话 UUID（为空时新生成）补齐
+// Codex 探测请求头，使出站 session-id / thread-id / X-Codex-Window-ID 与请求体
+// prompt_cache_key 同源自洽。
+func applyOpenAICodexProbeHeadersWithSession(h http.Header, sessionID string) {
 	if h == nil {
 		return
 	}
 	ensureCodexIdentityHeaders(h)
-	h.Set("X-Codex-Window-ID", uuid.NewString())
+	sessionID = strings.TrimSpace(sessionID)
+	if _, err := uuid.Parse(sessionID); err != nil {
+		sessionID = uuid.NewString()
+	}
+	h.Set("X-Codex-Window-ID", sessionID+":0")
+	h.Set("session-id", sessionID)
+	h.Set("thread-id", sessionID)
+}
+
+// ensureOpenAICodexSessionHeader 为声明了官方 Codex 客户端身份但缺少连字符
+// session-id 请求头的出站请求补齐 UUID 形态的 session-id。
+// 真实 Codex 客户端（codex-api/src/requests/headers.rs）在每个请求上必带连字符
+// session-id；当上游开启引擎指纹校验而入站来自兼容桥接、旧版客户端或仅通过
+// header_overrides 声明 Codex 身份时，按会话种子确定性派生 UUID 避免触发 403。
+func ensureOpenAICodexSessionHeader(c *gin.Context, account *Account, h http.Header, body []byte, promptCacheKeyHint string) {
+	if h == nil || strings.TrimSpace(h.Get("session-id")) != "" {
+		return
+	}
+	if !openai.IsCodexOfficialClientOriginator(h.Get("originator")) && !openai.IsCodexOfficialClientRequest(h.Get("user-agent")) {
+		return
+	}
+	if existing := strings.TrimSpace(h.Get("session_id")); existing != "" {
+		if _, err := uuid.Parse(existing); err == nil {
+			h.Set("session-id", existing)
+		} else {
+			h.Set("session-id", generateSessionUUID(existing))
+		}
+		return
+	}
+	seed := ""
+	if c != nil && c.Request != nil {
+		seed = extractClientSessionID(c.Request.Header)
+	}
+	if seed == "" {
+		seed = strings.TrimSpace(promptCacheKeyHint)
+	}
+	if seed == "" && len(body) > 0 {
+		seed = strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+	}
+	if seed != "" {
+		isolated := isolateOpenAIUpstreamSessionID(getAPIKeyIDFromContext(c), codexAccountIdentitySource(c, account), seed)
+		h.Set("session-id", generateSessionUUID(isolated))
+		return
+	}
+	h.Set("session-id", uuid.NewString())
+}
+
+// isolateFallbackCodexHyphenHeaders 在 OAuth 账号缺少持久化身份命名空间时，
+// 对客户端透传的连字符 session-id / thread-id 执行租户隔离，防止跨 API Key 碰撞。
+// 具备命名空间的账号交给 applyCodexAccountIdentityHeaders 统一派生。
+func isolateFallbackCodexHyphenHeaders(c *gin.Context, account *Account, h http.Header) {
+	if h == nil || account == nil || !account.UsesOpenAICodexProtocol() {
+		return
+	}
+	if codexAccountIdentityNamespace(codexAccountIdentitySource(c, account)) != "" {
+		return
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	for _, name := range [...]string{"session-id", "thread-id"} {
+		if raw := strings.TrimSpace(h.Get(name)); raw != "" {
+			h.Set(name, generateSessionUUID(isolateOpenAISessionID(apiKeyID, raw)))
+		}
+	}
 }
 
 // enforceCodexIdentityHeaders 收口 OAuth（ChatGPT 内部接口）出站请求的客户端身份头。

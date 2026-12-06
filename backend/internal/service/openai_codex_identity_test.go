@@ -1,11 +1,16 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -16,6 +21,12 @@ func requireOpenAICodexProbeHeaders(t *testing.T, h http.Header) {
 	require.Equal(t, codexCLIVersion, h.Get("Version"))
 	require.Equal(t, "responses=experimental", h.Get("OpenAI-Beta"))
 	require.NotEmpty(t, h.Get("X-Codex-Window-ID"))
+	sessionID := h.Get("session-id")
+	require.NotEmpty(t, sessionID)
+	_, err := uuid.Parse(sessionID)
+	require.NoError(t, err)
+	require.Equal(t, sessionID, h.Get("thread-id"))
+	require.Equal(t, sessionID+":0", h.Get("X-Codex-Window-ID"))
 }
 
 // 强制统一出口：无论客户端自报什么身份，OAuth 出站的 User-Agent / originator / version
@@ -346,3 +357,112 @@ func TestCodexCanonicalUserAgentFallsBackWithoutResolver(t *testing.T) {
 	require.Equal(t, codexCLIUserAgent, CodexCanonicalUserAgent())
 	require.Equal(t, codexCLIVersion, CodexCanonicalClientVersion())
 }
+
+func TestOpenAICodexHyphenSessionHeadersAcrossModes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &OpenAIGatewayService{
+		cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
+	}
+	body := []byte(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"cache-seed-123","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+
+	t.Run("API key passthrough and normal forwarding preserve client hyphen session-id and thread-id", func(t *testing.T) {
+		account := &Account{
+			ID:       101,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":  "sk-test",
+				"base_url": "https://api.example.invalid",
+			},
+		}
+		for _, passthrough := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Request.Header.Set("originator", "Codex Desktop")
+			c.Request.Header.Set("user-agent", "Codex Desktop/0.174.0 (Windows 10.0.19045; x86_64) dumb (codex_desktop; 26.1201.41126)")
+			c.Request.Header.Set("session-id", "11111111-2222-4333-8444-555555555555")
+			c.Request.Header.Set("thread-id", "66666666-7777-4888-8999-aaaaaaaaaaaa")
+			c.Request.Header.Set("x-codex-window-id", "66666666-7777-4888-8999-aaaaaaaaaaaa:0")
+
+			var req *http.Request
+			var err error
+			if passthrough {
+				req, err = svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "sk-test")
+			} else {
+				req, err = svc.buildUpstreamRequest(context.Background(), c, account, body, "sk-test", true, "cache-seed-123", true)
+			}
+			require.NoError(t, err)
+			require.Equal(t, "11111111-2222-4333-8444-555555555555", req.Header.Get("session-id"))
+			require.Equal(t, "66666666-7777-4888-8999-aaaaaaaaaaaa", req.Header.Get("thread-id"))
+			require.Equal(t, "66666666-7777-4888-8999-aaaaaaaaaaaa:0", req.Header.Get("x-codex-window-id"))
+		}
+	})
+
+	t.Run("API key with Codex header_overrides synthesizes deterministic UUID session-id when absent", func(t *testing.T) {
+		account := &Account{
+			ID:       102,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":                 "sk-test",
+				"base_url":                "https://api.example.invalid",
+				"header_override_enabled": true,
+				"header_overrides": map[string]any{
+					"originator":            "Codex Desktop",
+					"user-agent":            "Codex Desktop/0.174.0 (Windows 10.0.19045; x86_64) dumb (codex_desktop; 26.1201.41126)",
+					"x-codex-beta-features": "remote_compaction_v2",
+				},
+			},
+		}
+		wantUUID := generateSessionUUID(isolateOpenAISessionID(42, "cache-seed-123"))
+		_, parseErr := uuid.Parse(wantUUID)
+		require.NoError(t, parseErr)
+
+		for _, passthrough := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Set("api_key", &APIKey{ID: 42})
+
+			var req *http.Request
+			var err error
+			if passthrough {
+				req, err = svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "sk-test")
+			} else {
+				req, err = svc.buildUpstreamRequest(context.Background(), c, account, body, "sk-test", true, "cache-seed-123", false)
+			}
+			require.NoError(t, err)
+			require.Equal(t, wantUUID, req.Header.Get("session-id"))
+		}
+	})
+
+	t.Run("plain non-Codex API key account does not inject session-id", func(t *testing.T) {
+		account := &Account{
+			ID:       103,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":  "sk-test",
+				"base_url": "https://api.example.invalid",
+			},
+		}
+		for _, passthrough := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Request.Header.Set("user-agent", "openai-python/1.50.0")
+
+			var req *http.Request
+			var err error
+			if passthrough {
+				req, err = svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "sk-test")
+			} else {
+				req, err = svc.buildUpstreamRequest(context.Background(), c, account, body, "sk-test", true, "cache-seed-123", false)
+			}
+			require.NoError(t, err)
+			require.Empty(t, req.Header.Get("session-id"))
+		}
+	})
+}
+

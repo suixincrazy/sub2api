@@ -416,11 +416,12 @@ func (s *OpenAIGatewayService) forwardAsAnthropicOnce(
 
 	// Override session_id with a deterministic UUID derived from the isolated
 	// session key, ensuring different API keys produce different upstream sessions.
+	var compatIsolatedSessionUUID string
 	if account.Platform != PlatformGrok && promptCacheKey != "" {
-		isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
-		upstreamReq.Header.Set("session_id", isolatedSessionID)
+		compatIsolatedSessionUUID = generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
+		upstreamReq.Header.Set("session_id", compatIsolatedSessionUUID)
 		if upstreamReq.Header.Get("conversation_id") != "" {
-			upstreamReq.Header.Set("conversation_id", isolatedSessionID)
+			upstreamReq.Header.Set("conversation_id", compatIsolatedSessionUUID)
 		}
 	}
 	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
@@ -434,6 +435,13 @@ func (s *OpenAIGatewayService) forwardAsAnthropicOnce(
 			zap.String("upstream_model", upstreamModel),
 			zap.Bool("compat_identity_restored", true),
 		)
+	}
+	if account.Platform != PlatformGrok {
+		if compatIsolatedSessionUUID != "" && (c == nil || strings.TrimSpace(c.GetHeader("session-id")) == "") &&
+			(strings.TrimSpace(upstreamReq.Header.Get("session-id")) != "" || account.UsesOpenAICodexProtocol()) {
+			upstreamReq.Header.Set("session-id", compatIsolatedSessionUUID)
+		}
+		ensureOpenAICodexSessionHeader(c, account, upstreamReq.Header, responsesBody, promptCacheKey)
 	}
 	if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
 		upstreamReq.Header.Del("conversation_id")
