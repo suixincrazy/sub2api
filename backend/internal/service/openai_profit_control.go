@@ -280,21 +280,46 @@ func attachSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult)
 	if gate, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && gate != nil {
 		sel.profitGate = gate
 	}
+	if protectedID, ok := ctx.Value(stickyFailoverBindingCtxKey{}).(int64); ok && protectedID > 0 {
+		sel.stickyFailoverProtectedID = protectedID
+	}
+	if staleID, ok := ctx.Value(stickyStaleBindingCtxKey{}).(int64); ok && staleID > 0 {
+		sel.stickyStaleBindingID = staleID
+	}
+	if scope, ok := ctx.Value(stickyRequestScopeCtxKey{}).(stickyRequestScope); ok && len(scope.routingAccountIDs) > 0 {
+		scopeCopy := scope
+		sel.stickyRequestScope = &scopeCopy
+	}
 	return sel
 }
 
-// ContextWithSelectionProfitGate 把选号时真实生效的利润门重放到 ctx 上。
-// handler 在拿到选号结果后必须用返回的 ctx 做抢槽后终检
+// ContextWithSelectionProfitGate 把选号时真实生效的利润门与粘性保护/失配标记
+// 重放到 ctx 上。handler 在拿到选号结果后必须用返回的 ctx 做抢槽后终检
 // （ProfitControlVetoLatest / GatewayProfitControlVetoLatest）与准入后粘性
-// 绑定，否则这两步会因为看不到调度栈内安装的门而退化为空操作。
+// 绑定，否则这两步会因为看不到调度栈内安装的上下文而退化或误覆盖既有绑定。
 func ContextWithSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult) context.Context {
-	if sel == nil || sel.profitGate == nil {
+	if sel == nil {
 		return ctx
 	}
-	if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing == sel.profitGate {
-		return ctx
+	if sel.profitGate != nil {
+		if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); !ok || existing != sel.profitGate {
+			ctx = context.WithValue(ctx, openAIProfitControlGateCtxKey{}, sel.profitGate)
+		}
 	}
-	return context.WithValue(ctx, openAIProfitControlGateCtxKey{}, sel.profitGate)
+	if sel.stickyFailoverProtectedID > 0 {
+		if existing, _ := ctx.Value(stickyFailoverBindingCtxKey{}).(int64); existing != sel.stickyFailoverProtectedID {
+			ctx = context.WithValue(ctx, stickyFailoverBindingCtxKey{}, sel.stickyFailoverProtectedID)
+		}
+	}
+	if sel.stickyStaleBindingID > 0 {
+		if existing, _ := ctx.Value(stickyStaleBindingCtxKey{}).(int64); existing != sel.stickyStaleBindingID {
+			ctx = context.WithValue(ctx, stickyStaleBindingCtxKey{}, sel.stickyStaleBindingID)
+		}
+	}
+	if sel.stickyRequestScope != nil && len(sel.stickyRequestScope.routingAccountIDs) > 0 {
+		ctx = context.WithValue(ctx, stickyRequestScopeCtxKey{}, *sel.stickyRequestScope)
+	}
+	return ctx
 }
 
 // openAIProfitControlVetoReason 报告利润门是否否决该账号。ctx 中没有门
@@ -353,14 +378,15 @@ func (s *OpenAIGatewayService) bindOpenAIStickySessionDuringSelection(ctx contex
 		return nil
 	}
 	// 非破坏性绑定：主号临时不可用回退到副号时，不得用副号覆盖仍存在的原始绑定，
-	// 否则主号恢复后会话切不回。账号永久失效由清理路径先删除绑定，existing=0 时可改绑。
+	// 否则主号恢复后会话切不回。账号永久失效由清理路径先删除绑定，existing=0 时可改绑；
+	// 确定性不兼容（模型/能力/渠道限制）由选号现场标记 stale 后放行改绑。
 	existingAccountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash)
 	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
 		// 同 gateway 侧：读失败继续绑定，避免缓存抖动导致整段会话失去粘性。
 		slog.Warn("sticky_binding_read_failed_during_selection", "group_id", derefGroupID(groupID), "account_id", accountID, "error", err)
 		existingAccountID = 0
 	}
-	if existingAccountID > 0 && existingAccountID != accountID {
+	if existingAccountID > 0 && existingAccountID != accountID && !stickyBindingDeterministicallyStale(ctx, existingAccountID) {
 		return nil
 	}
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
@@ -376,7 +402,7 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 	if sessionHash == "" || accountID <= 0 {
 		return nil
 	}
-	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+	if stickyBindingProtectedForFailover(ctx, accountID) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {
@@ -387,7 +413,7 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 		slog.Warn("profit_control_sticky_binding_read_failed", "group_id", derefGroupID(groupID), "account_id", accountID, "error", err)
 		return nil
 	}
-	if existingAccountID > 0 && existingAccountID != accountID {
+	if existingAccountID > 0 && existingAccountID != accountID && !stickyBindingDeterministicallyStale(ctx, existingAccountID) {
 		return nil
 	}
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)

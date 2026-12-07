@@ -175,7 +175,7 @@ func TestGeminiAPIKeyHeaderOverrides_AccountTestAndModelListAndCachedContent(t *
 			},
 		}
 		svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
-		res, err := svc.forwardGeminiModelsGET(scopedCtx, acc, "/v1beta/models")
+		res, err := svc.forwardGeminiModelsGET(scopedCtx, acc, "/v1beta/models", nil)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, res.StatusCode)
 		require.Len(t, upstream.headers, 1)

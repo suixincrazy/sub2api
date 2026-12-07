@@ -249,10 +249,10 @@ const proxyEndpointLabel = (proxy: Proxy): string => {
 }
 
 const filteredProxies = computed(() => {
-  if (!searchQuery.value) {
+  const query = searchQuery.value.trim().toLowerCase()
+  if (!query) {
     return props.proxies
   }
-  const query = searchQuery.value.toLowerCase()
   return props.proxies.filter((proxy) => {
     const searchableValues = [
       proxy.name,

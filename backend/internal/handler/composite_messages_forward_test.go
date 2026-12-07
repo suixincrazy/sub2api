@@ -102,8 +102,10 @@ func TestCompositeMessagesHandlerSelectsPriorityAndForwardsNativeProtocols(t *te
 				geminiCompatService: service.NewGeminiMessagesCompatService(nil, nil, nil, snapshot, nil, nil, upstream, nil, cfg),
 				concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(&fakeConcurrencyCache{}), SSEPingFormatClaude, 0)}
 			ctx := service.WithCompositeRouteDecision(context.Background(), service.CompositeRouteDecision{Matched: true,
-				GroupID: group.ID, Source: service.CompositeRouteSourceMessages, TargetPlatform: service.PlatformAnthropic,
-				PublicModel: "claude-opus-5-5", UpstreamModel: "claude-opus-5-5", Endpoint: service.CompositeRouteEndpointMessages})
+				GroupID: group.ID, Source: service.CompositeRouteSourceAccountPool,
+				CandidatePlatforms:    []string{service.PlatformAnthropic, service.PlatformGemini},
+				PublicModel:           "claude-opus-5-5", Endpoint: service.CompositeRouteEndpointMessages,
+				RequiredClaimStrength: service.CompositeClaimExplicit})
 			body := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":64,"stream":%t,"messages":[{"role":"user","content":"Say OK"}]}`, tc.stream)
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)

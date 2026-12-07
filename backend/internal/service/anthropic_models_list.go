@@ -6,15 +6,13 @@ import (
 )
 
 func (s *GatewayService) ExpandAnthropicLongContextModels(ctx context.Context, group *Group, models []string) []string {
-	var accounts []Account
-	var err error
+	var groupID *int64
 	var governedAccountIDs map[int64]struct{}
 	if group != nil {
+		groupID = &group.ID
 		governedAccountIDs = group.GetRoutingGovernedAccountIDs()
-		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, group.ID)
-	} else {
-		accounts, err = s.accountRepo.ListSchedulable(ctx)
 	}
+	accounts, err := s.listModelCatalogAccounts(ctx, groupID)
 	if err != nil {
 		return models
 	}

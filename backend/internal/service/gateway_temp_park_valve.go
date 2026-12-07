@@ -62,9 +62,15 @@ func (s *GatewayService) releaseEarliestTempParkedAccount(
 		return 0, tempParkValveNotEligible
 	}
 
-	platforms := []string{platform}
-	if useMixed {
-		platforms = append(platforms, PlatformAntigravity)
+	var platforms []string
+	if GenericCompositePoolActive(ctx) {
+		platforms = CompositeCandidatePlatformsFromContext(ctx)
+	}
+	if len(platforms) == 0 {
+		platforms = []string{platform}
+		if useMixed {
+			platforms = append(platforms, PlatformAntigravity)
+		}
 	}
 
 	parked, err := s.accountRepo.ListTempParkedByGroupIDAndPlatforms(ctx, *groupID, platforms)
@@ -90,10 +96,10 @@ func (s *GatewayService) releaseEarliestTempParkedAccount(
 			// 本次请求已经在这个号上失败过，放它回来只会原地再失败一次。
 			continue
 		}
-		if acc.Platform == PlatformAntigravity && !acc.IsMixedSchedulableForGateway(useMixed) {
+		if !s.gatewaySchedulingPlatformMatchesAccount(ctx, acc, platform, useMixed) {
 			continue
 		}
-		if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
+		if requestedModel != "" && !s.gatewaySchedulingModelSupported(ctx, acc, requestedModel) {
 			continue
 		}
 		if !s.isAccountSchedulableForQuota(acc) {

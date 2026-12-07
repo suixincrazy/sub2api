@@ -108,8 +108,9 @@ func (c *compositeMessagesSnapshot) GetSnapshot(ctx context.Context, bucket Sche
 func TestCompositeMessagesSchedulerUsesSeparateSnapshotsAndExactClaims(t *testing.T) {
 	group := &Group{ID: 6, Platform: PlatformComposite, Hydrated: true, Status: StatusActive}
 	ctx := context.WithValue(WithCompositeRouteDecision(context.Background(), CompositeRouteDecision{
-		Matched: true, GroupID: group.ID, Source: CompositeRouteSourceMessages,
-		TargetPlatform: PlatformAnthropic, PublicModel: "alias", UpstreamModel: "alias",
+		Matched: true, GroupID: group.ID, Source: CompositeRouteSourceAccountPool,
+		CandidatePlatforms: []string{PlatformAnthropic, PlatformGemini}, PublicModel: "alias",
+		RequiredClaimStrength: CompositeClaimExplicit,
 	}), ctxkey.Group, group)
 	accounts := map[int64]*Account{}
 	for i, platform := range []string{PlatformAnthropic, PlatformGemini, PlatformGemini} {
@@ -124,19 +125,17 @@ func TestCompositeMessagesSchedulerUsesSeparateSnapshotsAndExactClaims(t *testin
 	svc := &GatewayService{schedulerSnapshot: NewSchedulerSnapshotService(cache, nil, nil, nil, nil)}
 	listed, mixed, err := svc.listSchedulableAccounts(ctx, &group.ID, PlatformAnthropic, false)
 	require.NoError(t, err)
-	require.True(t, mixed)
+	require.False(t, mixed)
 	require.Len(t, listed, 3)
 	require.Len(t, cache.buckets, 2)
 	require.NotEqual(t, cache.buckets[0], cache.buckets[1])
 	for _, a := range listed {
-		require.Equal(t, a.ID != 3, svc.isModelSupportedByAccountWithContext(ctx, &a, "alias"))
+		require.Equal(t, a.ID != 3, svc.gatewaySchedulingModelSupported(ctx, &a, "alias"))
 	}
-	otherGroup := int64(7)
-	require.False(t, compositeMessagesSchedulingEnabled(ctx, &otherGroup))
-	rebound := WithCompositeRouteDecision(ctx, CompositeRouteDecision{Matched: true, GroupID: otherGroup, Source: CompositeRouteSourceMessages, TargetPlatform: PlatformAnthropic})
-	require.False(t, compositeMessagesSchedulingEnabled(rebound, &otherGroup), "fallback groups must not inherit the original mixed pool")
+	cleared := WithoutCompositeRouteContext(ctx)
+	require.False(t, GenericCompositePoolActive(cleared), "fallback groups must not inherit the original composite pool")
 	forced := context.WithValue(ctx, ctxkey.ForcePlatform, PlatformAnthropic)
-	require.False(t, compositeMessagesSchedulingEnabled(forced, &group.ID))
+	require.False(t, GenericCompositePoolActive(forced))
 	listed, _, err = svc.listSchedulableAccounts(forced, &group.ID, PlatformAnthropic, true)
 	require.NoError(t, err)
 	require.Len(t, listed, 1)
@@ -149,13 +148,13 @@ func TestCompositeMessagesRoutingPreservesExplicitRoutesAndOtherProtocols(t *tes
 	}}
 	resolver := NewCompositeRouteResolver(nil)
 	resolver.SetModelOwnershipResolver((&GatewayService{accountRepo: repo}).resolveCompositeModelOwnership)
-	for _, endpoint := range []string{CompositeRouteEndpointResponses, CompositeRouteEndpointGemini, CompositeRouteEndpointCountTokens} {
-		d, err := resolver.Resolve(context.Background(), 6, "alias", endpoint)
-		require.NoError(t, err)
-		require.False(t, d.Matched)
-	}
-	resolver.repo = compositeRouteRepoStub{routes: []CompositeModelRoute{{GroupID: 6, PublicModel: "alias", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformGemini, Endpoint: CompositeRouteEndpointMessages, Enabled: true}}}
 	d, err := resolver.Resolve(context.Background(), 6, "alias", CompositeRouteEndpointMessages)
+	require.NoError(t, err)
+	require.True(t, d.Matched)
+	require.Equal(t, CompositeRouteSourceAccountPool, d.Source)
+	require.Equal(t, []string{PlatformAnthropic, PlatformGemini}, d.CandidatePlatforms)
+	resolver.repo = compositeRouteRepoStub{routes: []CompositeModelRoute{{GroupID: 6, PublicModel: "alias", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformGemini, Endpoint: CompositeRouteEndpointMessages, Enabled: true}}}
+	d, err = resolver.Resolve(context.Background(), 6, "alias", CompositeRouteEndpointMessages)
 	require.NoError(t, err)
 	require.Equal(t, CompositeRouteSourceExplicit, d.Source)
 	require.Equal(t, PlatformGemini, d.TargetPlatform)

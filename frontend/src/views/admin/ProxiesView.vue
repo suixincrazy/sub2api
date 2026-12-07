@@ -843,9 +843,6 @@
                       {{ t('admin.proxies.sourceColumnName') }}
                     </th>
                     <th class="px-4 py-3 text-center font-medium text-gray-600 dark:text-gray-300">
-                      {{ t('admin.proxies.sourceColumnVisibility') }}
-                    </th>
-                    <th class="px-4 py-3 text-center font-medium text-gray-600 dark:text-gray-300">
                       {{ t('admin.proxies.sourceColumnNodes') }}
                     </th>
                     <th class="px-4 py-3 text-center font-medium text-gray-600 dark:text-gray-300">
@@ -1771,7 +1768,7 @@ const buildProxyQueryFilters = () => ({
   protocol: filters.protocol || undefined,
   status: (filters.status || undefined) as 'active' | 'inactive' | 'expired' | undefined,
   source_id: filters.source_id ? Number(filters.source_id) : undefined,
-  search: searchQuery.value || undefined,
+  search: searchQuery.value.trim() || undefined,
   sort_by: sortState.sort_by,
   sort_order: sortState.sort_order
 })

@@ -320,17 +320,8 @@ func (r *proxyRepository) ListWithOwnerScope(ctx context.Context, params paginat
 }
 
 func (r *proxyRepository) listWithFiltersAndOwnerScope(ctx context.Context, params pagination.PaginationParams, protocol, status, search, ownerScope string) ([]service.Proxy, *pagination.PaginationResult, error) {
-	q := r.client.Proxy.Query()
+	q := r.filteredProxyQuery(protocol, status, search)
 	q = applyProxyOwnerScope(q, ownerScope)
-	if protocol != "" {
-		q = q.Where(proxy.ProtocolEQ(protocol))
-	}
-	if status != "" {
-		q = q.Where(proxy.StatusEQ(status))
-	}
-	if search != "" {
-		q = q.Where(proxy.Or(proxy.NameContainsFold(search), proxy.HostContainsFold(search)))
-	}
 
 	total, err := q.Count(ctx)
 	if err != nil {
@@ -367,18 +358,9 @@ func (r *proxyRepository) ListWithAccountCountAndOwnerScope(ctx context.Context,
 }
 
 func (r *proxyRepository) listWithFiltersAndAccountCountAndOwnerScope(ctx context.Context, params pagination.PaginationParams, protocol, status, search, ownerScope string, sourceID int64) ([]service.ProxyWithAccountCount, *pagination.PaginationResult, error) {
-	q := r.client.Proxy.Query()
+	q := r.filteredProxyQuery(protocol, status, search)
 	q = applyProxyOwnerScope(q, ownerScope)
 	q = applyProxySourceFilter(q, sourceID)
-	if protocol != "" {
-		q = q.Where(proxy.ProtocolEQ(protocol))
-	}
-	if status != "" {
-		q = q.Where(proxy.StatusEQ(status))
-	}
-	if search != "" {
-		q = q.Where(proxy.Or(proxy.NameContainsFold(search), proxy.HostContainsFold(search)))
-	}
 
 	total, err := q.Count(ctx)
 	if err != nil {
@@ -428,6 +410,23 @@ func applyProxySourceFilter(q *dbent.ProxyQuery, sourceID int64) *dbent.ProxyQue
 			b.Ident(s.C(proxy.FieldExtra)).WriteString(" ->> ").Arg("source_id").WriteString(" = ").Arg(wanted)
 		}))
 	})
+}
+
+func (r *proxyRepository) filteredProxyQuery(protocol, status, search string) *dbent.ProxyQuery {
+	q := r.client.Proxy.Query()
+	if protocol != "" {
+		q = q.Where(proxy.ProtocolEQ(protocol))
+	}
+	if status != "" {
+		q = q.Where(proxy.StatusEQ(status))
+	}
+	if search = strings.TrimSpace(search); search != "" {
+		q = q.Where(proxy.Or(
+			proxy.NameContainsFold(search),
+			proxy.HostContainsFold(search),
+		))
+	}
+	return q
 }
 
 func (r *proxyRepository) listWithAccountCountSort(ctx context.Context, q *dbent.ProxyQuery, params pagination.PaginationParams, total int) ([]service.ProxyWithAccountCount, *pagination.PaginationResult, error) {
@@ -854,8 +853,12 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 		rows, err = exec.QueryContext(ctx, `
 			UPDATE accounts SET proxy_id=NULL, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
 				extra=CASE
-					WHEN type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
+					WHEN type='apikey' AND extra IS NOT NULL AND (
+						extra ? 'upstream_billing_probe'
+						OR (platform IN (`+ollamaCloudUsagePlatformsSQL+`) AND extra ? 'ollama_cloud_usage_snapshot')
+						OR ((platform = 'opencode_go' OR platform IN (`+opencodeGoUsageMountPlatformsSQL+`)) AND extra ? 'opencode_go_usage_snapshot')
+					)
+					THEN extra - 'upstream_billing_probe' - 'ollama_cloud_usage_snapshot' - 'opencode_go_usage_snapshot'
 					ELSE extra
 				END,
 				updated_at=NOW()
@@ -865,8 +868,12 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 		rows, err = exec.QueryContext(ctx, `
 			UPDATE accounts SET proxy_id=$2, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
 				extra=CASE
-					WHEN type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
+					WHEN type='apikey' AND extra IS NOT NULL AND (
+						extra ? 'upstream_billing_probe'
+						OR (platform IN (`+ollamaCloudUsagePlatformsSQL+`) AND extra ? 'ollama_cloud_usage_snapshot')
+						OR ((platform = 'opencode_go' OR platform IN (`+opencodeGoUsageMountPlatformsSQL+`)) AND extra ? 'opencode_go_usage_snapshot')
+					)
+					THEN extra - 'upstream_billing_probe' - 'ollama_cloud_usage_snapshot' - 'opencode_go_usage_snapshot'
 					ELSE extra
 				END,
 				updated_at=NOW()

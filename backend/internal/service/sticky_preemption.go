@@ -194,6 +194,7 @@ func (s *GatewayService) gatewayStickyPreemptionCandidates(
 	platform string,
 	useMixed bool,
 	requestedModel string,
+	isChannelRestricted func(*Account) bool,
 ) []stickyPreemptionCandidate {
 	out := make([]stickyPreemptionCandidate, 0, len(accounts))
 	for i := range accounts {
@@ -210,10 +211,13 @@ func (s *GatewayService) gatewayStickyPreemptionCandidates(
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {
 			continue
 		}
-		if !s.isAccountAllowedForRequest(ctx, acc, platform, useMixed) {
+		if !s.gatewaySchedulingPlatformMatchesAccount(ctx, acc, platform, useMixed) {
 			continue
 		}
-		if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
+		if requestedModel != "" && !s.gatewaySchedulingModelSupported(ctx, acc, requestedModel) {
+			continue
+		}
+		if isChannelRestricted != nil && isChannelRestricted(acc) {
 			continue
 		}
 		if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
@@ -246,6 +250,7 @@ func (s *GatewayService) maybePreemptGatewaySticky(
 	platform string,
 	useMixed bool,
 	requestedModel string,
+	isChannelRestricted func(*Account) bool,
 	pc stickyPreemptionConfig,
 ) bool {
 	if boundAccount == nil || s.cache == nil || sessionHash == "" {
@@ -254,7 +259,7 @@ func (s *GatewayService) maybePreemptGatewaySticky(
 	if !pc.higherPriority && !pc.samePriorityRotate {
 		return false
 	}
-	candidates := s.gatewayStickyPreemptionCandidates(ctx, accounts, boundAccount.ID, isExcluded, platform, useMixed, requestedModel)
+	candidates := s.gatewayStickyPreemptionCandidates(ctx, accounts, boundAccount.ID, isExcluded, platform, useMixed, requestedModel, isChannelRestricted)
 	if len(candidates) == 0 {
 		return false
 	}
@@ -380,7 +385,7 @@ func (s *OpenAIGatewayService) openaiStickyPreemptionCandidates(
 		if !parentHealthyForShadow(acc, parentLookup) {
 			continue
 		}
-		if s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel) {
+		if s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel) || s.isOpenAIOverloadBlocked(groupID, acc, requestedModel) {
 			continue
 		}
 		if needsUpstreamCheck && groupID != nil &&
