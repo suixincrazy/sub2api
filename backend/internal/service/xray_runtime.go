@@ -90,6 +90,7 @@ func NewXrayRuntimeManager(bin, workDir string) *XrayRuntimeManager {
 	if strings.TrimSpace(workDir) == "" {
 		workDir = filepath.Join(os.TempDir(), "sub2api-xray")
 	}
+	sweepStaleXrayRuntimeFiles(workDir)
 	maxInstances := parseXrayMaxInstances(os.Getenv("XRAY_MAX_INSTANCES"))
 	maxInstancesPerUser := parseXrayMaxInstancesPerUser(os.Getenv("XRAY_MAX_INSTANCES_PER_USER"))
 	if maxInstancesPerUser > maxInstances {
@@ -102,6 +103,23 @@ func NewXrayRuntimeManager(bin, workDir string) *XrayRuntimeManager {
 		maxInstances:        maxInstances,
 		maxInstancesPerUser: maxInstancesPerUser,
 		idleTTL:             parseProxyRuntimeIdleTTL(os.Getenv("XRAY_RUNTIME_IDLE_TTL")),
+	}
+}
+
+func sweepStaleXrayRuntimeFiles(workDir string) {
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "proxy-") || (!strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".log")) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(workDir, name)) //nolint:gosec // G703: workDir is the private runtime dir and name is a direct child matching proxy-*.{json,log}.
 	}
 }
 
@@ -951,7 +969,7 @@ func xrayStreamSettings(q url.Values) (map[string]any, error) {
 			ws["path"] = path
 		}
 		if host := firstQuery(q, "host"); host != "" {
-			ws["headers"] = map[string]any{"Host": host}
+			ws["host"] = host
 		}
 		if maxEarlyData := intQuery(q, "ed", "maxEarlyData", "max_early_data"); maxEarlyData > 0 {
 			ws["maxEarlyData"] = maxEarlyData

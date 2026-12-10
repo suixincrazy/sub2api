@@ -50,10 +50,13 @@ func (r *scheduledTestPlanRepository) ListByAccountID(ctx context.Context, accou
 
 func (r *scheduledTestPlanRepository) ListEnabled(ctx context.Context) ([]*service.ScheduledTestPlan, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, account_id, model_id, cron_expression, enabled, max_results, auto_recover, last_run_at, next_run_at, created_at, updated_at, probe_interval_seconds, keepalive_interval_seconds, keepalive_max_interval_seconds, last_status, consecutive_failures
-		FROM scheduled_test_plans
-		WHERE enabled = true
-		ORDER BY next_run_at ASC NULLS FIRST, id ASC
+		SELECT p.id, p.account_id, p.model_id, p.cron_expression, p.enabled, p.max_results, p.auto_recover, p.last_run_at, p.next_run_at, p.created_at, p.updated_at, p.probe_interval_seconds, p.keepalive_interval_seconds, p.keepalive_max_interval_seconds, p.last_status, p.consecutive_failures
+		FROM scheduled_test_plans p
+		JOIN accounts a ON a.id = p.account_id
+		WHERE p.enabled = true
+			AND a.deleted_at IS NULL
+			AND ((a.schedulable = true AND a.status = 'active') OR (p.auto_recover = true AND a.status IN ('active', 'error')))
+		ORDER BY p.next_run_at ASC NULLS FIRST, p.id ASC
 	`)
 	if err != nil {
 		return nil, err

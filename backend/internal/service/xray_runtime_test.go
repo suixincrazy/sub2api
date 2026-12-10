@@ -66,6 +66,34 @@ func TestBuildXrayOutboundVMess(t *testing.T) {
 	if stream["network"] != "ws" || stream["security"] != "tls" {
 		t.Fatalf("stream settings mismatch: %#v", stream)
 	}
+	ws := requireXrayMap(t, stream["wsSettings"], "wsSettings")
+	if ws["host"] != "cdn.example.com" || ws["path"] != "/ws" {
+		t.Fatalf("wsSettings mismatch: %#v", ws)
+	}
+	if _, deprecated := ws["headers"]; deprecated {
+		t.Fatalf("wsSettings must use top-level host instead of deprecated headers: %#v", ws)
+	}
+}
+
+func TestNewXrayRuntimeManagerSweepsStaleFiles(t *testing.T) {
+	workDir := t.TempDir()
+	staleJSON := filepath.Join(workDir, "proxy-5-abcdef012345-123456.json")
+	staleLog := filepath.Join(workDir, "proxy-5-abcdef012345-123456.log")
+	keepFile := filepath.Join(workDir, "keep.txt")
+	for _, p := range []string{staleJSON, staleLog, keepFile} {
+		if err := os.WriteFile(p, []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = NewXrayRuntimeManager("xray-test-helper", workDir)
+	for _, removed := range []string{staleJSON, staleLog} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected stale file %s to be swept, got err=%v", removed, err)
+		}
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("expected unrelated file %s to remain, got err=%v", keepFile, err)
+	}
 }
 
 func TestBuildXrayOutboundVMessWithFragment(t *testing.T) {
