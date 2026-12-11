@@ -38,11 +38,11 @@ var (
 
 	// Strip per-request identifiers (e.g. request id, trace id, UUID, long hex/digits)
 	// so repeated identical upstream errors coalesce under one throttle bucket.
-	backgroundFailureDynamicIDPattern = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b(?:req|trace|resp|chatcmpl|msg)_[A-Za-z0-9_-]+\b|\b[0-9a-f]{16,}\b|\b\d{6,}\b`)
+	backgroundFailureDynamicIDPattern = regexp.MustCompile(`(?i)((?:request|trace)[ _-]?id\s*[:=]\s*)[A-Za-z0-9._-]+|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b(?:req|trace|resp|chatcmpl|msg)_[A-Za-z0-9_-]+\b|\b[0-9a-f]{16,}\b|\b\d{6,}\b`)
 )
 
 func normalizeBackgroundFailureSignature(message string) string {
-	return backgroundFailureDynamicIDPattern.ReplaceAllString(message, "#")
+	return backgroundFailureDynamicIDPattern.ReplaceAllString(message, "${1}#")
 }
 
 func resetBackgroundFailureLogThrottleForTest() {

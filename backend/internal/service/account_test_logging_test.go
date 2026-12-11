@@ -120,14 +120,14 @@ func TestAccountTestBackgroundFailureLogThrottle(t *testing.T) {
 	}
 
 	// First failure logs immediately.
-	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 20261211103829542681234)"}}`)
+	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 202612111045081923322228268d9d6LX1IVzh0)","type":"new_api_error","param":"","code":"***"}}`)
 	require.Len(t, logs.FilterMessage("account_test.failed").All(), 1)
 
-	// Repeated failures with different dynamic request IDs within 5 minutes are suppressed.
+	// Repeated failures with different alphanumeric request IDs within 5 minutes are suppressed.
 	now = now.Add(2 * time.Second)
-	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 20261211103831999999999)"}}`)
+	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 202612111045051614700208268d9d6Sws3d4eD)","type":"new_api_error","param":"","code":"***"}}`)
 	now = now.Add(2 * time.Second)
-	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 20261211103833111111111)"}}`)
+	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 202612111045022822807878268d9d6eJFBTKYJ)","type":"new_api_error","param":"","code":"***"}}`)
 	require.Len(t, logs.FilterMessage("account_test.failed").All(), 1)
 
 	// Distinct error message is NOT suppressed.
@@ -136,7 +136,7 @@ func TestAccountTestBackgroundFailureLogThrottle(t *testing.T) {
 
 	// After interval elapses, next identical failure logs with suppressed_count=2.
 	now = now.Add(5 * time.Minute)
-	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 20261211104335000000000)"}}`)
+	logAccountTestError(newBgCtx(), `API returned 429: {"error":{"message":"Too many concurrent sessions, please retry later (request id: 202612111050081923322228268d9d6AbCdEf12)","type":"new_api_error","param":"","code":"***"}}`)
 	entries := logs.FilterMessage("account_test.failed").All()
 	require.Len(t, entries, 3)
 	require.Equal(t, int64(2), entries[2].ContextMap()["suppressed_count"])
