@@ -1,6 +1,7 @@
 package service
 
 import (
+	"regexp"
 	"sync"
 	"time"
 
@@ -34,7 +35,15 @@ var (
 	backgroundFailureLogStates   = make(map[backgroundFailureLogKey]*backgroundFailureLogState)
 	backgroundFailureLogNow      = time.Now
 	backgroundFailureLogInterval = backgroundFailureLogThrottleInterval
+
+	// Strip per-request identifiers (e.g. request id, trace id, UUID, long hex/digits)
+	// so repeated identical upstream errors coalesce under one throttle bucket.
+	backgroundFailureDynamicIDPattern = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b(?:req|trace|resp|chatcmpl|msg)_[A-Za-z0-9_-]+\b|\b[0-9a-f]{16,}\b|\b\d{6,}\b`)
 )
+
+func normalizeBackgroundFailureSignature(message string) string {
+	return backgroundFailureDynamicIDPattern.ReplaceAllString(message, "#")
+}
 
 func resetBackgroundFailureLogThrottleForTest() {
 	backgroundFailureLogMu.Lock()
@@ -45,7 +54,11 @@ func resetBackgroundFailureLogThrottleForTest() {
 func shouldLogBackgroundAccountTestFailure(accountID int64, modelID, message string) (bool, int) {
 	now := backgroundFailureLogNow()
 	interval := backgroundFailureLogInterval
-	key := backgroundFailureLogKey{accountID: accountID, modelID: modelID, message: message}
+	key := backgroundFailureLogKey{
+		accountID: accountID,
+		modelID:   modelID,
+		message:   normalizeBackgroundFailureSignature(message),
+	}
 
 	backgroundFailureLogMu.Lock()
 	defer backgroundFailureLogMu.Unlock()
