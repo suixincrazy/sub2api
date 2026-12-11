@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -29,6 +30,8 @@ func (r *accountTestLoggingRepo) GetByID(context.Context, int64) (*Account, erro
 }
 
 func TestAccountTestFailureLogAttribution(t *testing.T) {
+	resetBackgroundFailureLogThrottleForTest()
+	t.Cleanup(resetBackgroundFailureLogThrottleForTest)
 	gin.SetMode(gin.TestMode)
 	for _, background := range []bool{false, true} {
 		for _, missing := range []bool{false, true} {
@@ -90,4 +93,60 @@ func TestAccountTestErrorLogRedaction(t *testing.T) {
 	last, ok := logs.All()[1].ContextMap()["error"].(string)
 	require.True(t, ok)
 	require.Less(t, len(last), 2100)
+}
+
+func TestAccountTestBackgroundFailureLogThrottle(t *testing.T) {
+	resetBackgroundFailureLogThrottleForTest()
+	t.Cleanup(resetBackgroundFailureLogThrottleForTest)
+
+	origNow := backgroundFailureLogNow
+	origInterval := backgroundFailureLogInterval
+	t.Cleanup(func() {
+		backgroundFailureLogNow = origNow
+		backgroundFailureLogInterval = origInterval
+	})
+
+	now := time.Date(2026, 12, 11, 18, 0, 0, 0, time.UTC)
+	backgroundFailureLogNow = func() time.Time { return now }
+	backgroundFailureLogInterval = 5 * time.Minute
+
+	core, logs := observer.New(zap.WarnLevel)
+	newBgCtx := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/", nil).WithContext(logger.IntoContext(context.Background(), zap.New(core)))
+		c.Set(accountTestBackgroundKey, true)
+		initAccountTestLogger(c, 6, "gpt-6-astra", AccountTestModeDefault)
+		return c
+	}
+
+	// First failure logs immediately.
+	logAccountTestError(newBgCtx(), "API returned 429: Too many concurrent sessions")
+	require.Len(t, logs.FilterMessage("account_test.failed").All(), 1)
+
+	// Repeated identical failures within 5 minutes are suppressed.
+	now = now.Add(2 * time.Second)
+	logAccountTestError(newBgCtx(), "API returned 429: Too many concurrent sessions")
+	now = now.Add(2 * time.Second)
+	logAccountTestError(newBgCtx(), "API returned 429: Too many concurrent sessions")
+	require.Len(t, logs.FilterMessage("account_test.failed").All(), 1)
+
+	// Distinct error message is NOT suppressed.
+	logAccountTestError(newBgCtx(), "API returned 500: upstream overloaded")
+	require.Len(t, logs.FilterMessage("account_test.failed").All(), 2)
+
+	// After interval elapses, next identical failure logs with suppressed_count=2.
+	now = now.Add(5 * time.Minute)
+	logAccountTestError(newBgCtx(), "API returned 429: Too many concurrent sessions")
+	entries := logs.FilterMessage("account_test.failed").All()
+	require.Len(t, entries, 3)
+	require.Equal(t, int64(2), entries[2].ContextMap()["suppressed_count"])
+
+	// Manual HTTP tests are never throttled.
+	for i := 0; i < 3; i++ {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/accounts/6/test", nil).WithContext(logger.IntoContext(context.Background(), zap.New(core)))
+		initAccountTestLogger(c, 6, "gpt-6-astra", AccountTestModeDefault)
+		logAccountTestError(c, "API returned 429: Too many concurrent sessions")
+	}
+	require.Len(t, logs.FilterMessage("account_test.failed").All(), 6)
 }

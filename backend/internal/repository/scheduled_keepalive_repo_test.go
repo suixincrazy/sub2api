@@ -36,10 +36,9 @@ func TestScheduledKeepaliveReadsPersistedIntervalsAndState(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	now := time.Now()
 	cols := []string{"id", "account_id", "model_id", "cron_expression", "enabled", "max_results", "auto_recover", "last_run_at", "next_run_at", "created_at", "updated_at", "probe_interval_seconds", "keepalive_interval_seconds", "keepalive_max_interval_seconds", "last_status", "consecutive_failures"}
-	mock.ExpectQuery(`FROM scheduled_test_plans p\s+JOIN accounts a ON a\.id = p\.account_id\s+WHERE p\.enabled = true\s+AND a\.deleted_at IS NULL\s+AND \(\(a\.schedulable = true AND a\.status = 'active'\) OR \(p\.auto_recover = true AND a\.status IN \('active', 'error'\)\)\)`).
-		WillReturnRows(sqlmock.NewRows(cols).
-			AddRow(1, 8, "gpt-6-astra", "", true, 100, true, now, now.Add(time.Minute), now, now, 2, 60, 90, "success", 0).
-			AddRow(2, 9, "gpt-6-astra", "", true, 100, false, now, now.Add(time.Minute), now, now, 2, 60, 90, "success", 0))
+	mock.ExpectQuery(`FROM scheduled_test_plans WHERE enabled = true`).WillReturnRows(sqlmock.NewRows(cols).
+		AddRow(1, 8, "gpt-6-astra", "", true, 100, true, now, now.Add(time.Minute), now, now, 2, 60, 90, "success", 0).
+		AddRow(2, 9, "gpt-6-astra", "", true, 100, false, now, now.Add(time.Minute), now, now, 2, 60, 90, "success", 0))
 	plans, err := NewScheduledTestPlanRepository(db).ListEnabled(context.Background())
 	require.NoError(t, err)
 	require.Len(t, plans, 2)

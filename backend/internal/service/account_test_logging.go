@@ -1,6 +1,9 @@
 package service
 
 import (
+	"sync"
+	"time"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/gin-gonic/gin"
@@ -8,7 +11,68 @@ import (
 	"go.uber.org/zap"
 )
 
-const accountTestBackgroundKey = "account_test_background"
+const (
+	accountTestBackgroundKey             = "account_test_background"
+	accountTestAccountIDKey              = "account_test_account_id"
+	accountTestModelIDKey                = "account_test_model_id"
+	backgroundFailureLogThrottleInterval = 5 * time.Minute
+)
+
+type backgroundFailureLogKey struct {
+	accountID int64
+	modelID   string
+	message   string
+}
+
+type backgroundFailureLogState struct {
+	lastLoggedAt time.Time
+	suppressed   int
+}
+
+var (
+	backgroundFailureLogMu       sync.Mutex
+	backgroundFailureLogStates   = make(map[backgroundFailureLogKey]*backgroundFailureLogState)
+	backgroundFailureLogNow      = time.Now
+	backgroundFailureLogInterval = backgroundFailureLogThrottleInterval
+)
+
+func resetBackgroundFailureLogThrottleForTest() {
+	backgroundFailureLogMu.Lock()
+	defer backgroundFailureLogMu.Unlock()
+	backgroundFailureLogStates = make(map[backgroundFailureLogKey]*backgroundFailureLogState)
+}
+
+func shouldLogBackgroundAccountTestFailure(accountID int64, modelID, message string) (bool, int) {
+	now := backgroundFailureLogNow()
+	interval := backgroundFailureLogInterval
+	key := backgroundFailureLogKey{accountID: accountID, modelID: modelID, message: message}
+
+	backgroundFailureLogMu.Lock()
+	defer backgroundFailureLogMu.Unlock()
+
+	if len(backgroundFailureLogStates) > 1024 {
+		cutoff := now.Add(-2 * interval)
+		for k, st := range backgroundFailureLogStates {
+			if st.lastLoggedAt.Before(cutoff) {
+				delete(backgroundFailureLogStates, k)
+			}
+		}
+	}
+
+	st, ok := backgroundFailureLogStates[key]
+	if !ok {
+		backgroundFailureLogStates[key] = &backgroundFailureLogState{lastLoggedAt: now}
+		return true, 0
+	}
+	if now.Sub(st.lastLoggedAt) < interval {
+		st.suppressed++
+		return false, 0
+	}
+	suppressed := st.suppressed
+	st.suppressed = 0
+	st.lastLoggedAt = now
+	return true, suppressed
+}
 
 // Bind attribution before lookup so missing accounts are identifiable too. The
 // request logger retains HTTP request IDs or the caller's background correlation.
@@ -17,6 +81,8 @@ func initAccountTestLogger(c *gin.Context, accountID int64, modelID, mode string
 	if c.GetBool(accountTestBackgroundKey) {
 		source = "background"
 	}
+	c.Set(accountTestAccountIDKey, accountID)
+	c.Set(accountTestModelIDKey, modelID)
 	ctx := c.Request.Context()
 	l := logger.FromContext(ctx).With(
 		zap.String("component", "service.account_test"),
@@ -41,8 +107,24 @@ func bindAccountTestPlatform(c *gin.Context, account *Account) {
 func logAccountTestError(c *gin.Context, message string) {
 	// Redact known credential fields before bounding text; truncating first can
 	// cut a quoted credential in half and prevent the redactor from matching it.
-	message = logredact.RedactText(message, "api_key", "authorization")
+	message = truncateString(logredact.RedactText(message, "api_key", "authorization"), 2048)
+	if c.GetBool(accountTestBackgroundKey) {
+		ok, suppressed := shouldLogBackgroundAccountTestFailure(
+			c.GetInt64(accountTestAccountIDKey),
+			c.GetString(accountTestModelIDKey),
+			message,
+		)
+		if !ok {
+			return
+		}
+		fields := []zap.Field{zap.String("error", message)}
+		if suppressed > 0 {
+			fields = append(fields, zap.Int("suppressed_count", suppressed))
+		}
+		logger.FromContext(c.Request.Context()).Warn("account_test.failed", fields...)
+		return
+	}
 	logger.FromContext(c.Request.Context()).Warn("account_test.failed",
-		zap.String("error", truncateString(message, 2048)),
+		zap.String("error", message),
 	)
 }
