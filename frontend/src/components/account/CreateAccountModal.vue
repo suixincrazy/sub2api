@@ -3639,6 +3639,54 @@
         </div>
       </div>
 
+      <!-- OpenAI API Key 忽略上游 default 档位降级开关 -->
+      <div
+        v-if="form.platform === 'openai' && accountCategory === 'apikey'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <label
+              id="create-openai-ignore-default-service-tier-downgrade-label"
+              class="input-label mb-0"
+            >
+              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="openai-ignore-default-service-tier-downgrade-toggle"
+            role="switch"
+            aria-labelledby="create-openai-ignore-default-service-tier-downgrade-label"
+            :disabled="!isCustomOpenAIBaseUrl(apiKeyBaseUrl)"
+            :aria-checked="ignoreDefaultTierDowngrade"
+            @click="openAIIgnoreDefaultServiceTierDowngradeEnabled = !openAIIgnoreDefaultServiceTierDowngradeEnabled"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              'disabled:cursor-not-allowed disabled:opacity-50',
+              ignoreDefaultTierDowngrade ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                ignoreDefaultTierDowngrade ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
+        <p
+          v-if="isCustomOpenAIBaseUrl(apiKeyBaseUrl) && !openAIIgnoreDefaultServiceTierDowngradeEnabled"
+          class="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+          data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"
+        >
+          {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
+        </p>
+      </div>
+
       <div
         v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -4375,6 +4423,10 @@ import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import CodexHistoryFilterSetting from '@/components/account/CodexHistoryFilterSetting.vue'
 import {
+  OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
+  isCustomOpenAIBaseUrl
+} from '@/components/account/openaiServiceTierBilling'
+import {
   applyAntigravityProjectID,
   applyHeaderOverride,
   applyInterceptWarmup,
@@ -4984,6 +5036,13 @@ const openaiPassthroughModelFilterEnabled = ref(false)
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
 const codexHistoryFilterEnabled = ref<boolean | null>(null)
+const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
+watch(apiKeyBaseUrl, () => {
+  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
+}, { flush: 'sync' })
+const ignoreDefaultTierDowngrade = computed<boolean>(() =>
+  isCustomOpenAIBaseUrl(apiKeyBaseUrl.value) && openAIIgnoreDefaultServiceTierDowngradeEnabled.value
+)
 const openAILongContextBillingTouched = ref(false)
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
@@ -5499,6 +5558,7 @@ watch(
       openaiPassthroughEnabled.value = false
       openaiPassthroughModelFilterEnabled.value = false
       openaiFlattenNamespacesEnabled.value = false
+      openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
       openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
@@ -5537,6 +5597,9 @@ watch(
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
       codexRequestCompressionEnabled.value = false
+    }
+    if (platform !== 'openai' || category !== 'apikey') {
+      openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
     }
     if (platform !== 'anthropic' || category !== 'apikey') {
       anthropicPassthroughEnabled.value = false
@@ -5970,6 +6033,7 @@ const resetForm = () => {
   openAILongContextBillingEnabled.value = false
   codexHistoryFilterEnabled.value = null
   openAILongContextBillingTouched.value = false
+  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
@@ -6073,6 +6137,11 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     delete extra.codex_history_filter_enabled
   } else {
     extra.codex_history_filter_enabled = codexHistoryFilterEnabled.value
+  }
+  if (accountCategory.value === 'apikey' && ignoreDefaultTierDowngrade.value) {
+    extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] = true
+  } else {
+    delete extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY]
   }
 
   if (accountCategory.value === 'oauth-based' && codexCLIOnlyEnabled.value) {
