@@ -50,6 +50,11 @@ func TestApplyGeminiCompatThinkingConfig(t *testing.T) {
 		{name: "carbon medium budget", model: "gemini-4-carbon", claudeBody: `{"thinking":{"type":"enabled","budget_tokens":4096}}`, wantLevel: "medium"},
 		{name: "carbon cannot disable thinking", model: "gemini-4-carbon", claudeBody: `{"thinking":{"type":"disabled"}}`, wantLevel: "low"},
 		{name: "carbon preserves upstream default", model: "gemini-4-carbon", claudeBody: `{}`, wantNoConfig: true},
+		{name: "carbon xhigh clamps to high", model: "gemini-4-carbon", claudeBody: `{"output_config":{"effort":"xhigh"}}`, wantLevel: "high"},
+		{name: "neon medium", model: "gemini-4-neon", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "medium"},
+		{name: "neon xhigh", model: "gemini-4-neon", claudeBody: `{"output_config":{"effort":"xhigh"}}`, wantLevel: "xhigh"},
+		{name: "neon max", model: "models/gemini-4-neon", claudeBody: `{"output_config":{"effort":"max"}}`, wantLevel: "max"},
+		{name: "neon xhigh with thoughts", model: "gemini-4-neon", claudeBody: `{"output_config":{"effort":"xhigh"},"thinking":{"type":"adaptive"}}`, includeThoughts: true, wantLevel: "xhigh", wantThoughts: true},
 		{name: "gemini 4 uses level", model: "gemini-4-argon", claudeBody: `{"output_config":{"effort":"low"}}`, wantLevel: "low"},
 		{name: "medium outside verified models becomes high", model: "gemini-4-argon", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "high"},
 		{name: "medium budget outside verified models becomes high", model: "gemini-4-argon", claudeBody: `{"thinking":{"type":"enabled","budget_tokens":4096}}`, wantLevel: "high"},
@@ -183,6 +188,7 @@ func TestGeminiMessagesForward_IncludeThoughtsFollowsClientThinking(t *testing.T
 		wantLevel    string
 	}{
 		{name: "stream with adaptive thinking", body: `{"model":"gemini-3.7-flash","stream":true,"max_tokens":1024,"thinking":{"type":"adaptive"},"output_config":{"effort":"medium"},"messages":[{"role":"user","content":"hi"}]}`, wantThoughts: true, wantLevel: "medium"},
+		{name: "stream neon with xhigh effort", body: `{"model":"gemini-4-neon","stream":true,"max_tokens":1024,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`, wantThoughts: true, wantLevel: "xhigh"},
 		{name: "stream without thinking", body: `{"model":"gemini-3.7-flash","stream":true,"max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`},
 		{name: "non stream with thinking", body: `{"model":"gemini-3.7-flash","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":31999},"messages":[{"role":"user","content":"hi"}]}`, wantLevel: "high"},
 	}

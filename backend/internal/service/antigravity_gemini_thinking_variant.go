@@ -94,7 +94,7 @@ func geminiThinkingLevelFromClaudeBody(claudeBody []byte, thinking *antigravity.
 		return "low"
 	case "medium":
 		return "medium"
-	case "high":
+	case "high", "xhigh", "max":
 		return "high"
 	default:
 		return geminiThinkingLevelFromClaudeThinking(thinking)
