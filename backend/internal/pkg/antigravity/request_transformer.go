@@ -8,6 +8,7 @@ import (
 	"log"
 	"math/rand"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,7 +144,7 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 	generationConfig := buildGenerationConfig(reqForConfig)
 
 	// 4. 构建 tools
-	tools := buildTools(claudeReq.Tools)
+	tools := buildToolsForRequest(claudeReq)
 
 	// 5. 构建内部请求
 	innerRequest := GeminiRequest{
@@ -704,6 +705,19 @@ func parseToolResultContent(content json.RawMessage, isError bool) string {
 	if err := json.Unmarshal(content, &arr); err == nil {
 		var texts []string
 		for _, item := range arr {
+			if itemType, _ := item["type"].(string); itemType == "tool_reference" {
+				toolName, _ := item["tool_name"].(string)
+				toolName = strings.TrimSpace(toolName)
+				if toolName == "" {
+					if name, ok := item["name"].(string); ok {
+						toolName = strings.TrimSpace(name)
+					}
+				}
+				if toolName != "" {
+					texts = append(texts, fmt.Sprintf("[tool_reference: %s]", toolName))
+				}
+				continue
+			}
 			if text, ok := item["text"].(string); ok {
 				texts = append(texts, text)
 			}
@@ -927,11 +941,145 @@ func isCodeExecutionTool(tool ClaudeTool) bool {
 	return strings.TrimSpace(tool.Type) == "code_execution"
 }
 
+// maxAntigravityFunctionDeclarations Antigravity/Gemini 上游单次请求允许的最大 functionDeclarations 数量
+const maxAntigravityFunctionDeclarations = 512
+
+func isToolDeferred(tool ClaudeTool) bool {
+	if tool.DeferLoading {
+		return true
+	}
+	return tool.Custom != nil && tool.Custom.DeferLoading
+}
+
+func toolReferenceName(block ContentBlock) string {
+	if name := strings.TrimSpace(block.ToolName); name != "" {
+		return name
+	}
+	return strings.TrimSpace(block.Name)
+}
+
+func extractForcedToolChoiceName(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var choice struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &choice); err != nil {
+		return ""
+	}
+	if choice.Type == "tool" {
+		return strings.TrimSpace(choice.Name)
+	}
+	return ""
+}
+
+func collectReferencedToolNames(messages []ClaudeMessage) map[string]bool {
+	referenced := make(map[string]bool)
+	for _, msg := range messages {
+		if len(msg.Content) == 0 {
+			continue
+		}
+		var blocks []ContentBlock
+		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
+			continue
+		}
+		for _, block := range blocks {
+			switch block.Type {
+			case "tool_use":
+				if name := strings.TrimSpace(block.Name); name != "" {
+					referenced[name] = true
+				}
+			case "tool_reference":
+				if name := toolReferenceName(block); name != "" {
+					referenced[name] = true
+				}
+			case "tool_result":
+				if len(block.Content) == 0 {
+					continue
+				}
+				var inner []ContentBlock
+				if err := json.Unmarshal(block.Content, &inner); err != nil {
+					continue
+				}
+				for _, ib := range inner {
+					if ib.Type == "tool_reference" {
+						if name := toolReferenceName(ib); name != "" {
+							referenced[name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return referenced
+}
+
+func capFunctionDeclarations(funcDecls []GeminiFunctionDecl, forcedTool string, referenced map[string]bool, limit int) []GeminiFunctionDecl {
+	if limit <= 0 || len(funcDecls) <= limit {
+		return funcDecls
+	}
+
+	type candidate struct {
+		idx      int
+		name     string
+		priority int
+	}
+
+	candidates := make([]candidate, len(funcDecls))
+	for i, decl := range funcDecls {
+		name := strings.TrimSpace(decl.Name)
+		prio := 2
+		switch {
+		case forcedTool != "" && name == forcedTool:
+			prio = 0
+		case referenced[name]:
+			prio = 1
+		case strings.HasPrefix(name, "mcp__"):
+			prio = 3
+		default:
+			prio = 2
+		}
+		candidates[i] = candidate{idx: i, name: name, priority: prio}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.priority != b.priority {
+			return a.priority < b.priority
+		}
+		if a.priority == 3 && a.name != b.name {
+			return a.name < b.name
+		}
+		return a.idx < b.idx
+	})
+
+	keep := make([]bool, len(funcDecls))
+	for i := 0; i < limit; i++ {
+		keep[candidates[i].idx] = true
+	}
+
+	capped := make([]GeminiFunctionDecl, 0, limit)
+	for i, decl := range funcDecls {
+		if keep[i] {
+			capped = append(capped, decl)
+		}
+	}
+	return capped
+}
+
 // buildTools 构建 tools
 func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
-	if len(tools) == 0 {
+	return buildToolsForRequest(&ClaudeRequest{Tools: tools})
+}
+
+// buildToolsForRequest 结合会话历史与 tool_choice 构建 tools，支持 defer_loading 过滤、去重与 <=512 裁剪
+func buildToolsForRequest(req *ClaudeRequest) []GeminiToolDeclaration {
+	if req == nil || len(req.Tools) == 0 {
 		return nil
 	}
+	tools := req.Tools
 
 	hasWebSearch := hasWebSearchTool(tools)
 	hasCodeExecution := false
@@ -942,15 +1090,25 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 		}
 	}
 
+	forcedTool := extractForcedToolChoiceName(req.ToolChoice)
+	referencedTools := collectReferencedToolNames(req.Messages)
+
 	// 普通工具
 	var funcDecls []GeminiFunctionDecl
+	seenNames := make(map[string]struct{}, len(tools))
 	for _, tool := range tools {
 		if isWebSearchTool(tool) || isCodeExecutionTool(tool) {
 			continue
 		}
 		// 跳过无效工具名称
-		if strings.TrimSpace(tool.Name) == "" {
+		name := strings.TrimSpace(tool.Name)
+		if name == "" {
 			log.Printf("Warning: skipping tool with empty name")
+			continue
+		}
+
+		// 跳过未通过 tool_reference 揭示、未在历史 tool_use 出现且未被 tool_choice 强制的 defer_loading 工具
+		if isToolDeferred(tool) && name != forcedTool && !referencedTools[name] {
 			continue
 		}
 
@@ -972,6 +1130,12 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 			inputSchema = tool.InputSchema
 		}
 
+		// 按名称去重（首次出现优先）
+		if _, exists := seenNames[name]; exists {
+			continue
+		}
+		seenNames[name] = struct{}{}
+
 		// 清理 JSON Schema
 		// 1. 深度清理 [undefined] 值
 		DeepCleanUndefined(inputSchema)
@@ -990,6 +1154,11 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 			Description: description,
 			Parameters:  params,
 		})
+	}
+
+	if len(funcDecls) > maxAntigravityFunctionDeclarations {
+		log.Printf("[antigravity] capping function declarations from %d to %d", len(funcDecls), maxAntigravityFunctionDeclarations)
+		funcDecls = capFunctionDeclarations(funcDecls, forcedTool, referencedTools, maxAntigravityFunctionDeclarations)
 	}
 
 	// Antigravity v1internal 协议不支持内置工具与 functionDeclarations 混用：

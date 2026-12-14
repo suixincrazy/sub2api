@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +42,10 @@ const (
 	geminiDefaultSameAccountRetries = 4
 	geminiRetryBaseDelay            = 1 * time.Second
 	geminiRetryMaxDelay             = 16 * time.Second
+
+	geminiStreamFirstContentTimeout = 120 * time.Second
+	geminiStreamDefaultInterval     = 180 * time.Second
+	geminiStreamDefaultKeepalive    = 10 * time.Second
 )
 
 const (
@@ -556,9 +562,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	// Vertex 账号的响应由 antigravity 处理器渲染：思考内容、thoughtSignature 与缓存用量都会回传给客户端，
 	// 非流式响应同样带思考内容；回给客户端的思考签名带 geminiVertexThinkingSignatureMarker。
 	renderWithAntigravity := account.IsVertexServiceAccount()
-	geminiReq, err := convertClaudeMessagesToGeminiRequest(body, mappedModel, true)
+	geminiReq, toolsTruncated, err := convertClaudeMessagesToGeminiRequestWithStats(body, mappedModel, true)
 	if err != nil {
 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+	}
+	if toolsTruncated > 0 {
+		logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini] WARN: truncated %d tool declarations exceeding limit %d (account=%d, model=%s)", toolsTruncated, MaxGeminiFunctionDeclarations, account.ID, mappedModel)
 	}
 	if geminiImageGenerationDenied(c, geminiReq, originalModel, mappedModel) {
 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
@@ -806,7 +815,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: detected signature-related 400, retrying with downgraded Claude blocks (%s)", account.ID, stageName)
 					// 降级只改写历史块，思考参数沿用客户端原始请求。
 					geminiReq = applyGeminiCompatThinkingConfig(retryGeminiReq, originalClaudeBody, mappedModel, includeThoughts)
-					sleepGeminiBackoff(1)
+					if !sleepGeminiBackoffWithContext(ctx, 1) {
+						return nil, ctx.Err()
+					}
 					continue
 				}
 			}
@@ -845,7 +856,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			}
 			retryAttempt := attempt - signatureRetryStage
-			if retryAttempt < maxAttempts {
+			effectiveMaxAttempts := geminiEffectiveMaxAttempts(account, resp.StatusCode, resp.Header, respBody, maxAttempts)
+			if retryAttempt < effectiveMaxAttempts {
 				upstreamReqID := resp.Header.Get(requestIDHeader)
 				if upstreamReqID == "" {
 					upstreamReqID = resp.Header.Get("x-goog-request-id")
@@ -873,8 +885,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					Detail:             upstreamDetail,
 				})
 
-				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream status %d, retry %d/%d", account.ID, resp.StatusCode, retryAttempt, maxAttempts)
-				sleepGeminiBackoff(retryAttempt)
+				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream status %d, retry %d/%d", account.ID, resp.StatusCode, retryAttempt, effectiveMaxAttempts)
+				if !sleepGeminiBackoffWithContext(ctx, retryAttempt) {
+					return nil, ctx.Err()
+				}
 				continue
 			}
 			// Final attempt: surface the upstream error body (mapped below) instead of a generic retry error.
@@ -1022,6 +1036,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	}
 	if requestID != "" {
 		c.Header("x-request-id", requestID)
+	}
+	if toolsTruncated > 0 && c != nil {
+		c.Header("X-Sub2api-Tools-Truncated", strconv.Itoa(toolsTruncated))
 	}
 
 	var usage *ClaudeUsage
@@ -1359,7 +1376,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			if resp.StatusCode == 429 {
 				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			}
-			if attempt < maxAttempts {
+			effectiveMaxAttempts := geminiEffectiveMaxAttempts(account, resp.StatusCode, resp.Header, respBody, maxAttempts)
+			if attempt < effectiveMaxAttempts {
 				upstreamReqID := resp.Header.Get(requestIDHeader)
 				if upstreamReqID == "" {
 					upstreamReqID = resp.Header.Get("x-goog-request-id")
@@ -1387,8 +1405,10 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 					Detail:             upstreamDetail,
 				})
 
-				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream status %d, retry %d/%d", account.ID, resp.StatusCode, attempt, maxAttempts)
-				sleepGeminiBackoff(attempt)
+				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream status %d, retry %d/%d", account.ID, resp.StatusCode, attempt, effectiveMaxAttempts)
+				if !sleepGeminiBackoffWithContext(ctx, attempt) {
+					return nil, ctx.Err()
+				}
 				continue
 			}
 			if action == "countTokens" {
@@ -1883,8 +1903,37 @@ func (s *GeminiMessagesCompatService) recordGeminiNativeUpstreamError(c *gin.Con
 	return upstreamMsg
 }
 
+// geminiEffectiveMaxAttempts returns the per-account attempt cap for a retryable upstream status.
+// For API-key 429 bursts without an explicit positive Retry-After, cap same-account retries to at most
+// 1 retry (2 total attempts) so requests fail over quickly to a sibling Gemini account instead of
+// burning ~22s across 4 retries on a single rate-limited key.
+func geminiEffectiveMaxAttempts(account *Account, statusCode int, headers http.Header, respBody []byte, maxAttempts int) int {
+	if statusCode == http.StatusTooManyRequests && account != nil && account.Type == AccountTypeAPIKey {
+		if delay, ok := parseUpstreamRetryAfterDelay(headers, respBody); !ok || delay <= 0 {
+			if maxAttempts > 2 {
+				return 2
+			}
+		}
+	}
+	return maxAttempts
+}
+
 func sleepGeminiBackoff(attempt int) {
-	delay := geminiRetryBaseDelay * time.Duration(1<<uint(attempt-1))
+	_ = sleepGeminiBackoffWithContext(context.Background(), attempt)
+}
+
+func sleepGeminiBackoffWithContext(ctx context.Context, attempt int) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	shift := attempt - 1
+	if shift > 10 {
+		shift = 10
+	}
+	delay := geminiRetryBaseDelay * time.Duration(1<<uint(shift))
 	if delay > geminiRetryMaxDelay {
 		delay = geminiRetryMaxDelay
 	}
@@ -1893,10 +1942,21 @@ func sleepGeminiBackoff(attempt int) {
 	r := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	jitter := time.Duration(float64(delay) * 0.2 * (r.Float64()*2 - 1))
 	sleepFor := delay + jitter
-	if sleepFor < 0 {
-		sleepFor = 0
+	if sleepFor <= 0 {
+		return ctx == nil || ctx.Err() == nil
 	}
-	time.Sleep(sleepFor)
+	if ctx == nil {
+		time.Sleep(sleepFor)
+		return true
+	}
+	timer := time.NewTimer(sleepFor)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 var (
@@ -2253,12 +2313,6 @@ func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *
 }
 
 func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*geminiStreamResult, error) {
-	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-	c.Header("X-Accel-Buffering", "no")
-	c.Status(http.StatusOK)
-
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
@@ -2281,8 +2335,83 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			},
 		},
 	}
-	writeSSE(c.Writer, "message_start", messageStart)
-	flusher.Flush()
+
+	streamInterval := geminiStreamDefaultInterval
+	keepaliveInterval := geminiStreamDefaultKeepalive
+	if s != nil && s.cfg != nil {
+		if s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
+			streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+		} else {
+			streamInterval = 0
+		}
+		if s.cfg.Gateway.StreamKeepaliveInterval > 0 {
+			keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
+		} else {
+			keepaliveInterval = 0
+		}
+	}
+	firstContentTimeout := geminiStreamFirstContentTimeout
+	if streamInterval > 0 && streamInterval < firstContentTimeout {
+		firstContentTimeout = streamInterval
+	}
+
+	firstContentTimer := time.NewTimer(firstContentTimeout)
+	firstContentCh := firstContentTimer.C
+	var intervalTimer *time.Timer
+	var intervalCh <-chan time.Time
+	var keepaliveTicker *time.Ticker
+	var keepaliveCh <-chan time.Time
+	defer func() {
+		if firstContentTimer != nil {
+			firstContentTimer.Stop()
+		}
+		if intervalTimer != nil {
+			intervalTimer.Stop()
+		}
+		if keepaliveTicker != nil {
+			keepaliveTicker.Stop()
+		}
+	}()
+
+	resetIntervalTimer := func() {
+		if intervalTimer == nil || streamInterval <= 0 {
+			return
+		}
+		if !intervalTimer.Stop() {
+			select {
+			case <-intervalTimer.C:
+			default:
+			}
+		}
+		intervalTimer.Reset(streamInterval)
+	}
+
+	streamStarted := false
+	startStream := func() {
+		if streamStarted {
+			return
+		}
+		streamStarted = true
+		if firstContentTimer != nil {
+			firstContentTimer.Stop()
+			firstContentCh = nil
+		}
+		if streamInterval > 0 {
+			intervalTimer = time.NewTimer(streamInterval)
+			intervalCh = intervalTimer.C
+		}
+		if keepaliveInterval > 0 {
+			keepaliveTicker = time.NewTicker(keepaliveInterval)
+			keepaliveCh = keepaliveTicker.C
+		}
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		c.Status(http.StatusOK)
+		writeSSE(c.Writer, "message_start", messageStart)
+		flusher.Flush()
+	}
 
 	var firstTokenMs *int
 	var usage ClaudeUsage
@@ -2301,12 +2430,85 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	var seenToolJSON geminiTextDelta
 	var grounding geminiGroundingAccumulator
 
+	var reqCtx context.Context
+	var reqCtxDone <-chan struct{}
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+		reqCtxDone = reqCtx.Done()
+	}
+
+	type geminiStreamReadEvent struct {
+		line string
+		err  error
+	}
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	readCh := make(chan geminiStreamReadEvent, 1)
+	done := make(chan struct{})
+	defer close(done)
+
+	go func() {
+		defer close(readCh)
+		for {
+			line, err := reader.ReadLineString()
+			select {
+			case readCh <- geminiStreamReadEvent{line: line, err: err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	for {
-		line, err := reader.ReadLineString()
-		if err != nil && !errors.Is(err, io.EOF) {
-			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
-				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during messages stream, billing collected usage: %v", err)
+		var ev geminiStreamReadEvent
+		var chOpen bool
+		// Prefer already-buffered lines from readCh before checking reqCtxDone so
+		// chunks read prior to client disconnect (e.g. final usage chunk) are never lost.
+		select {
+		case ev, chOpen = <-readCh:
+		default:
+			select {
+			case ev, chOpen = <-readCh:
+			case <-firstContentCh:
+				_ = resp.Body.Close()
+				return nil, &UpstreamFailoverError{
+					StatusCode:   http.StatusGatewayTimeout,
+					Stage:        GatewayFailureStageInference,
+					Reason:       GatewayFailureReason("gemini_stream_first_content_timeout"),
+					ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"upstream gemini stream timed out before first content"}}`),
+				}
+			case <-intervalCh:
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("stream read timeout: no data for %v", streamInterval)
+			case <-keepaliveCh:
+				_, _ = io.WriteString(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+				flusher.Flush()
+				continue
+			case <-reqCtxDone:
+				_ = resp.Body.Close()
+				ctxErr := reqCtx.Err()
+				if geminiStreamAbortedWithBillableOutput(c, ctxErr, &usage) {
+					logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during messages stream, billing collected usage: %v", ctxErr)
+					return &geminiStreamResult{
+						usage:            &usage,
+						firstTokenMs:     firstTokenMs,
+						clientDisconnect: true,
+						finished:         finishReason != "",
+					}, nil
+				}
+				return nil, fmt.Errorf("stream read error: %w", ctxErr)
+			}
+		}
+		if !chOpen {
+			break
+		}
+
+		line, readErr := ev.line, ev.err
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if geminiStreamAbortedWithBillableOutput(c, readErr, &usage) {
+				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during messages stream, billing collected usage: %v", readErr)
 				return &geminiStreamResult{
 					usage:            &usage,
 					firstTokenMs:     firstTokenMs,
@@ -2314,25 +2516,42 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					finished:         finishReason != "",
 				}, nil
 			}
-			return nil, fmt.Errorf("stream read error: %w", err)
+			clientGone := errors.Is(readErr, context.Canceled) || (reqCtx != nil && reqCtx.Err() != nil)
+			if !streamStarted && !clientGone && !errors.Is(readErr, bufio.ErrTooLong) {
+				_ = resp.Body.Close()
+				return nil, &UpstreamFailoverError{
+					StatusCode:   http.StatusBadGateway,
+					Stage:        GatewayFailureStageInference,
+					Reason:       GatewayFailureReason("gemini_stream_empty_before_start"),
+					ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"upstream gemini stream closed before first content"}}`),
+				}
+			}
+			return nil, fmt.Errorf("stream read error: %w", readErr)
+		}
+
+		if streamStarted && strings.TrimSpace(line) != "" {
+			resetIntervalTimer()
 		}
 
 		if !strings.HasPrefix(line, "data:") {
-			if errors.Is(err, io.EOF) {
+			if errors.Is(readErr, io.EOF) {
 				break
 			}
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "" || payload == "[DONE]" {
-			if errors.Is(err, io.EOF) {
+			if errors.Is(readErr, io.EOF) {
 				break
 			}
 			continue
 		}
 
-		unwrappedBytes, err := unwrapGeminiResponse([]byte(payload))
-		if err != nil {
+		unwrappedBytes, unwrapErr := unwrapGeminiResponse([]byte(payload))
+		if unwrapErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 		observer := upstreamResponseModelObserverFromContext(c)
@@ -2343,9 +2562,19 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		observeGeminiImageOutputs(c, unwrappedBytes)
 
 		var geminiResp map[string]any
-		if err := json.Unmarshal(unwrappedBytes, &geminiResp); err != nil {
+		if unmarshalErr := json.Unmarshal(unwrappedBytes, &geminiResp); unmarshalErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
+		if len(geminiResp) == 0 {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			continue
+		}
+		startStream()
 
 		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 			finishReason = fr
@@ -2532,8 +2761,17 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		}
 
 		// Process the final unterminated line at EOF as well.
-		if errors.Is(err, io.EOF) {
+		if errors.Is(readErr, io.EOF) {
 			break
+		}
+	}
+
+	if !streamStarted {
+		return nil, &UpstreamFailoverError{
+			StatusCode:   http.StatusBadGateway,
+			Stage:        GatewayFailureStageInference,
+			Reason:       GatewayFailureReason("gemini_stream_empty_before_start"),
+			ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"upstream gemini stream closed before first content"}}`),
 		}
 	}
 
@@ -3623,9 +3861,14 @@ func convertClaudeMessagesToGeminiGenerateContent(body []byte, model string) ([]
 // convertClaudeMessagesToGeminiRequest 同 convertClaudeMessagesToGeminiGenerateContent；
 // markedThinkingSignatures 见 convertClaudeMessagesToGeminiContents。
 func convertClaudeMessagesToGeminiRequest(body []byte, model string, markedThinkingSignatures bool) ([]byte, error) {
+	out, _, err := convertClaudeMessagesToGeminiRequestWithStats(body, model, markedThinkingSignatures)
+	return out, err
+}
+
+func convertClaudeMessagesToGeminiRequestWithStats(body []byte, model string, markedThinkingSignatures bool) ([]byte, int, error) {
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	toolUseIDToName := make(map[string]string)
@@ -3633,7 +3876,7 @@ func convertClaudeMessagesToGeminiRequest(body []byte, model string, markedThink
 	systemText := extractClaudeSystemText(req["system"])
 	contents, err := convertClaudeMessagesToGeminiContents(req["messages"], toolUseIDToName, gemini.SupportsMultimodalFunctionResponses(model), markedThinkingSignatures)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	out := make(map[string]any)
@@ -3644,7 +3887,8 @@ func convertClaudeMessagesToGeminiRequest(body []byte, model string, markedThink
 	}
 	out["contents"] = contents
 
-	if tools := convertClaudeToolsToGeminiTools(req["tools"]); tools != nil {
+	tools, truncated := convertClaudeToolsToGeminiToolsWithContext(req["tools"], req["messages"], req["tool_choice"])
+	if tools != nil {
 		out["tools"] = tools
 	}
 
@@ -3654,7 +3898,11 @@ func convertClaudeMessagesToGeminiRequest(body []byte, model string, markedThink
 	}
 
 	stripGeminiFunctionIDs(out)
-	return json.Marshal(out)
+	marshaled, err := json.Marshal(out)
+	if err != nil {
+		return nil, truncated, err
+	}
+	return marshaled, truncated, nil
 }
 
 func stripGeminiFunctionIDs(req map[string]any) {
@@ -3948,6 +4196,22 @@ func extractClaudeContentText(v any) string {
 				if text, ok := pm["text"].(string); ok {
 					_, _ = sb.WriteString(text)
 				}
+			case "tool_reference":
+				toolName, _ := pm["tool_name"].(string)
+				toolName = strings.TrimSpace(toolName)
+				if toolName == "" {
+					if name, ok := pm["name"].(string); ok {
+						toolName = strings.TrimSpace(name)
+					}
+				}
+				if toolName != "" {
+					if sb.Len() > 0 {
+						_, _ = sb.WriteString("\n")
+					}
+					_, _ = sb.WriteString("[tool_reference: ")
+					_, _ = sb.WriteString(toolName)
+					_, _ = sb.WriteString("]")
+				}
 			case "document":
 				if source, ok := pm["source"].(map[string]any); ok {
 					if sourceType, _ := source["type"].(string); sourceType == "text" {
@@ -4128,20 +4392,30 @@ func extractClaudeToolResultMediaParts(v any) []any {
 }
 
 func convertClaudeToolsToGeminiTools(tools any) []any {
+	converted, _ := convertClaudeToolsToGeminiToolsWithContext(tools, nil, nil)
+	return converted
+}
+
+func convertClaudeToolsToGeminiToolsWithContext(tools any, messages any, toolChoice any) ([]any, int) {
 	arr, ok := tools.([]any)
 	if !ok || len(arr) == 0 {
-		return nil
+		return nil, 0
 	}
 
+	filtered, truncated := filterAndCapClaudeTools(arr, messages, toolChoice, MaxGeminiFunctionDeclarations)
+
 	hasWebSearch := false
-	funcDecls := make([]any, 0, len(arr))
-	for _, t := range arr {
+	funcDecls := make([]any, 0, len(filtered))
+	for _, t := range filtered {
 		tm, ok := t.(map[string]any)
 		if !ok {
 			continue
 		}
 		if isClaudeWebSearchToolMap(tm) {
 			hasWebSearch = true
+			continue
+		}
+		if isNonFunctionClaudeTool(tm) {
 			continue
 		}
 
@@ -4157,6 +4431,9 @@ func convertClaudeToolsToGeminiTools(tools any) []any {
 				continue
 			}
 			name, _ = tm["name"].(string)
+			if strings.TrimSpace(name) == "" {
+				name, _ = custom["name"].(string)
+			}
 			desc, _ = custom["description"].(string)
 			params = custom["input_schema"]
 		} else {
@@ -4199,9 +4476,9 @@ func convertClaudeToolsToGeminiTools(tools any) []any {
 		})
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, truncated
 	}
-	return out
+	return out, truncated
 }
 
 func normalizeGeminiRequestForAIStudio(body []byte) []byte {

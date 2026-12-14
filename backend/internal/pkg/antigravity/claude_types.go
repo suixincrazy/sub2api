@@ -18,6 +18,7 @@ type ClaudeRequest struct {
 	TopP         *float64            `json:"top_p,omitempty"`
 	TopK         *int                `json:"top_k,omitempty"`
 	Tools        []ClaudeTool        `json:"tools,omitempty"`
+	ToolChoice   json.RawMessage     `json:"tool_choice,omitempty"`
 	Thinking     *ThinkingConfig     `json:"thinking,omitempty"`
 	Metadata     *ClaudeMetadata     `json:"metadata,omitempty"`
 	OutputConfig *ClaudeOutputConfig `json:"output_config,omitempty"`
@@ -50,17 +51,19 @@ type ClaudeMetadata struct {
 // 1. 标准格式: { "name": "...", "description": "...", "input_schema": {...} }
 // 2. Custom 格式 (MCP): { "type": "custom", "name": "...", "custom": { "description": "...", "input_schema": {...} } }
 type ClaudeTool struct {
-	Type        string          `json:"type,omitempty"` // "custom" 或空（标准格式）
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`  // 标准格式使用
-	InputSchema map[string]any  `json:"input_schema,omitempty"` // 标准格式使用
-	Custom      *CustomToolSpec `json:"custom,omitempty"`       // custom 格式使用
+	Type         string          `json:"type,omitempty"` // "custom" 或空（标准格式）
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`  // 标准格式使用
+	InputSchema  map[string]any  `json:"input_schema,omitempty"` // 标准格式使用
+	DeferLoading bool            `json:"defer_loading,omitempty"`
+	Custom       *CustomToolSpec `json:"custom,omitempty"` // custom 格式使用
 }
 
 // CustomToolSpec MCP custom 工具规格
 type CustomToolSpec struct {
-	Description string         `json:"description,omitempty"`
-	InputSchema map[string]any `json:"input_schema"`
+	Description  string         `json:"description,omitempty"`
+	InputSchema  map[string]any `json:"input_schema"`
+	DeferLoading bool           `json:"defer_loading,omitempty"`
 }
 
 // ClaudeCustomToolSpec 兼容旧命名（MCP custom 工具规格）
@@ -88,6 +91,8 @@ type ContentBlock struct {
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   json.RawMessage `json:"content,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
+	// tool_reference (inside a tool_search tool_result)
+	ToolName string `json:"tool_name,omitempty"`
 	// image
 	Source *ImageSource `json:"source,omitempty"`
 }

@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -94,6 +96,8 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 
 	var resp *http.Response
 	retryStart := time.Now()
+	retriedPrunedTools := false
+	prunedToolsTruncated := 0
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
 		upstreamReq, wireBody, err := s.buildUpstreamRequestAnthropicAPIKeyPassthrough(upstreamCtx, c, account, input.Body, token)
@@ -136,6 +140,59 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			if readErr == nil && isAnthropicSafetyRefusalResponse(resp.StatusCode, respBody) {
 				return nil, s.newAnthropicSafetyFailoverError(c, resp, account, respBody)
+			}
+		}
+
+		if resp.StatusCode == http.StatusBadRequest {
+			respBody, readErr := s.readUpstreamErrorBody(resp)
+			_ = resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			if readErr == nil {
+				if isMissingThoughtSignatureError(respBody) {
+					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+						ProxyID:            opsUpstreamProxyID(account),
+						ProxyName:          opsUpstreamProxyName(account),
+						Platform:           account.Platform,
+						AccountID:          account.ID,
+						AccountName:        account.Name,
+						UpstreamStatusCode: resp.StatusCode,
+						UpstreamRequestID:  resp.Header.Get("x-request-id"),
+						UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+						Passthrough:        true,
+						Kind:               "compat_thought_signature_failover",
+						Message:            sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody))),
+						Detail: func() string {
+							if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+								return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+							}
+							return ""
+						}(),
+					})
+					logger.LegacyPrintf("service.gateway", "[Anthropic Passthrough] Account %d(%s) platform=%s returned missing thought_signature 400; failing over across platforms without penalizing account",
+						account.ID, account.Name, account.Platform)
+					return nil, &UpstreamFailoverError{
+						StatusCode:            http.StatusBadRequest,
+						ResponseBody:          respBody,
+						Stage:                 GatewayFailureStageRequestCompatibility,
+						Reason:                GatewayFailureReason("missing_thought_signature"),
+						ExcludePlatform:       account.Platform,
+						RebindStickyOnSuccess: true,
+					}
+				}
+				if isTooManyFunctionDeclarationsError(respBody) && !retriedPrunedTools && attempt < maxRetryAttempts {
+					if pruned, truncated, changed := pruneClaudeRequestBodyTools(input.Body, MaxGeminiFunctionDeclarations); changed {
+						retriedPrunedTools = true
+						prunedToolsTruncated = truncated
+						input.Body = pruned
+						slog.Warn("gateway_passthrough_pruned_claude_tools_on_400",
+							"account_id", account.ID,
+							"platform", account.Platform,
+							"truncated", truncated,
+							"max_decls", MaxGeminiFunctionDeclarations,
+						)
+						continue
+					}
+				}
 			}
 		}
 
@@ -267,6 +324,14 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 
 	if resp.StatusCode >= 400 {
 		return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
+	}
+	if retriedPrunedTools && input.Parsed != nil {
+		if err := input.Parsed.ReplaceBody(input.Body); err != nil {
+			return nil, err
+		}
+	}
+	if prunedToolsTruncated > 0 && c != nil {
+		c.Header("X-Sub2api-Tools-Truncated", strconv.Itoa(prunedToolsTruncated))
 	}
 
 	var usage *ClaudeUsage

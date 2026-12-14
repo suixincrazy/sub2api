@@ -401,6 +401,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			if fs.IsPlatformExcluded(account.Platform) {
+				releaseCompositePoolSelection(selection)
+				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+				fs.ExcludePlatformAccount(account.ID)
+				reqLog.Info("gateway.skip_excluded_platform_account",
+					zap.Int64("account_id", account.ID),
+					zap.String("platform", account.Platform),
+				)
+				continue
+			}
 			if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
 				return
 			}
@@ -510,6 +520,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
+			attemptStart := time.Now()
 			if account.Platform == service.PlatformAntigravity {
 				result, err = h.antigravityGatewayService.ForwardGemini(
 					requestCtx,
@@ -536,6 +547,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
 						return
 					}
+					fs.RecordAttemptElapsed(time.Since(attemptStart))
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
@@ -721,14 +733,33 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				zap.Bool("has_bound_session", hasBoundSession),
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
-			// 池请求把业务限制 deny 过的平台按 deniedPlatforms 整平台 mask 后重选
+			// 池请求把业务限制 deny 过的平台与本请求兼容性排除的平台按 deniedPlatforms 整平台 mask 后重选
 			//（候选池 immutable，mask 只叠加在当前请求 ctx 之上）；无 deny 时
 			// 返回原 ctx，非池请求不经此分支，选号 ctx 与原行为一致。
 			selectCtx := c.Request.Context()
 			if isPoolRequest {
-				if maskedCtx, ok := compositePoolSelectionRetryContext(selectCtx, poolDenials); ok {
-					selectCtx = maskedCtx
+				for excludedPlatform := range fs.ExcludedPlatforms {
+					poolDenials.deny(excludedPlatform)
 				}
+				maskedCtx, ok := compositePoolSelectionRetryContext(selectCtx, poolDenials)
+				if !ok {
+					if fs.LastFailoverErr != nil {
+						exhaustedPlatform := platform
+						if fs.LastFailedAccountPlatform != "" {
+							exhaustedPlatform = fs.LastFailedAccountPlatform
+						}
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, exhaustedPlatform, streamStarted)
+					} else if lastPolicyFailure.denied() {
+						streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
+							h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+						}
+						respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, streamAwareWrite)
+					} else {
+						h.handleFailoverExhaustedSimple(c, 502, streamStarted)
+					}
+					return
+				}
+				selectCtx = maskedCtx
 			}
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			if err != nil {
@@ -780,6 +811,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			if fs.IsPlatformExcluded(account.Platform) {
+				releaseCompositePoolSelection(selection)
+				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+				fs.ExcludePlatformAccount(account.ID)
+				reqLog.Info("gateway.skip_excluded_platform_account",
+					zap.Int64("account_id", account.ID),
+					zap.String("platform", account.Platform),
+				)
+				continue
+			}
 			if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
 				return
 			}
@@ -1093,6 +1134,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			canCrossFamilyDispatch := compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey)
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
+			attemptStart := time.Now()
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else if canCrossFamilyDispatch && account.Platform == service.PlatformGemini {
@@ -1299,6 +1341,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
+					fs.RecordAttemptElapsed(time.Since(attemptStart))
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
@@ -1365,13 +1408,27 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			//   下次请求粘性账号恢复后仍可命中
 			// 写入只覆盖缺失的键与本请求在利润门下 failover 掉的账号（准入时本请求自己写过它），
 			// 转发期间别的请求改绑的值不动。
-			failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs))
+			failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs)+1)
+			appendFailedOverID := func(id int64) {
+				if id <= 0 || id == account.ID {
+					return
+				}
+				for _, existing := range failedOverAccountIDs {
+					if existing == id {
+						return
+					}
+				}
+				failedOverAccountIDs = append(failedOverAccountIDs, id)
+			}
 			for _, attemptedAccountID := range attemptedAccountIDs {
-				if selection.ProfitGateActive() && attemptedAccountID != account.ID {
-					failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
+				if (selection.ProfitGateActive() || fs.RebindStickyOnSuccess) && attemptedAccountID != account.ID {
+					appendFailedOverID(attemptedAccountID)
 				}
 			}
-			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
+			if fs.RebindStickyOnSuccess && sessionBoundAccountID > 0 && sessionBoundAccountID != account.ID {
+				appendFailedOverID(sessionBoundAccountID)
+			}
+			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID || fs.RebindStickyOnSuccess) {
 				// Forward has completed; finish the bounded write even if the client disconnects.
 				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 				bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, schedAPIKey.GroupID, sessionKey, account.ID, failedOverAccountIDs)

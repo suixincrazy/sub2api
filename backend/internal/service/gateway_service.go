@@ -822,6 +822,8 @@ type UpstreamFailoverError struct {
 	// account over a fresh connection; the reset is not an account failure and
 	// must not trigger sticky-session escape or a schedule-result failure.
 	ConnectionResetBeforeOutput bool
+	ExcludePlatform             string // 跨平台兼容性失败时排除该平台全部账号（本请求内不再选同平台）
+	RebindStickyOnSuccess       bool   // failover 到其他账号成功后，允许覆写原粘性绑定，避免继续锁死在旧平台
 }
 
 func (e *UpstreamFailoverError) Error() string {

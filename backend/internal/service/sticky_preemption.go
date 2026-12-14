@@ -35,6 +35,7 @@ type stickyPreemptionDecision struct {
 // 使 anthropic / openai 两条路径可以复用同一套判定逻辑。
 type stickyPreemptionCandidate struct {
 	ID         int64
+	Platform   string
 	Priority   int
 	LastUsedAt *time.Time
 }
@@ -63,6 +64,11 @@ func evaluateStickyPreemption(
 	for i := range candidates {
 		cand := &candidates[i]
 		if cand.ID == bound.ID || cand.ID <= 0 {
+			continue
+		}
+		// 仅允许同平台粘性抢占：避免会话中途在协议不兼容平台之间被强行切换
+		// （例如 gemini <-> anthropic 触发 thought_signature 缺失）；跨平台 failover 与新会话路由不受影响。
+		if bound.Platform != "" && cand.Platform != "" && cand.Platform != bound.Platform {
 			continue
 		}
 
@@ -162,7 +168,7 @@ func stickyPreemptionCandidatesFromAccounts(accounts []*Account) []stickyPreempt
 		if acc == nil {
 			continue
 		}
-		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
+		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
 	}
 	return out
 }
@@ -172,7 +178,7 @@ func stickyPreemptionCandidateFromAccount(acc *Account) stickyPreemptionCandidat
 	if acc == nil {
 		return stickyPreemptionCandidate{}
 	}
-	return stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt}
+	return stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt}
 }
 
 // stickyPreemptionConfig 从调度配置读取三个开关，集中一处便于两条路径共用。
@@ -233,7 +239,7 @@ func (s *GatewayService) gatewayStickyPreemptionCandidates(
 		if !s.isAccountSchedulableForRPM(ctx, acc, false) {
 			continue
 		}
-		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
+		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
 	}
 	return out
 }
@@ -392,7 +398,7 @@ func (s *OpenAIGatewayService) openaiStickyPreemptionCandidates(
 			s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact) {
 			continue
 		}
-		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
+		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
 	}
 	return out
 }

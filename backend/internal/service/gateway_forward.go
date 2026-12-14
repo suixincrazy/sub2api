@@ -465,6 +465,8 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 	lastWireBody := body
 	retryStart := time.Now()
 	retriedRotatedToken := false
+	retriedPrunedTools := false
+	prunedToolsTruncated := 0
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
@@ -506,11 +508,60 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 			}
 		}
 
-		// 优先检测thinking block签名错误（400）并重试一次
+		// 优先检测跨平台兼容性错误、工具声明上限（400）以及 thinking block 签名错误（400）
 		if resp.StatusCode == 400 {
 			respBody, readErr := s.readUpstreamErrorBody(resp)
 			if readErr == nil {
 				_ = resp.Body.Close()
+
+				// (a) 缺少 thought_signature：跨平台历史不兼容，不罚账号健康，
+				// 直接排除当前平台并允许 failover 成功后覆写粘性绑定。
+				if isMissingThoughtSignatureError(respBody) {
+					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+						ProxyID:            opsUpstreamProxyID(account),
+						ProxyName:          opsUpstreamProxyName(account),
+						Platform:           account.Platform,
+						AccountID:          account.ID,
+						AccountName:        account.Name,
+						UpstreamStatusCode: resp.StatusCode,
+						UpstreamRequestID:  resp.Header.Get("x-request-id"),
+						UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+						Kind:               "compat_thought_signature_failover",
+						Message:            sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody))),
+						Detail: func() string {
+							if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+								return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+							}
+							return ""
+						}(),
+					})
+					logger.LegacyPrintf("service.gateway", "[Forward] Account %d(%s) platform=%s returned missing thought_signature 400; failing over across platforms without penalizing account",
+						account.ID, account.Name, account.Platform)
+					return nil, &UpstreamFailoverError{
+						StatusCode:            http.StatusBadRequest,
+						ResponseBody:          respBody,
+						Stage:                 GatewayFailureStageRequestCompatibility,
+						Reason:                GatewayFailureReason("missing_thought_signature"),
+						ExcludePlatform:       account.Platform,
+						RebindStickyOnSuccess: true,
+					}
+				}
+
+				// (b) 工具声明数超过 512：响应式过滤 defer_loading 并按确定性优先级裁剪至 512 后同号重试一次。
+				if isTooManyFunctionDeclarationsError(respBody) && !retriedPrunedTools && attempt < maxRetryAttempts {
+					if pruned, truncated, changed := pruneClaudeRequestBodyTools(body, MaxGeminiFunctionDeclarations); changed {
+						retriedPrunedTools = true
+						prunedToolsTruncated = truncated
+						body = pruned
+						slog.Warn("gateway_pruned_claude_tools_on_400",
+							"account_id", account.ID,
+							"platform", account.Platform,
+							"truncated", truncated,
+							"max_decls", MaxGeminiFunctionDeclarations,
+						)
+						continue
+					}
+				}
 
 				if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -950,11 +1001,14 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 
 	// 处理正常响应
 
-	if !bytes.Equal(lastWireBody, body) {
+	if retriedPrunedTools || !bytes.Equal(lastWireBody, body) {
 		// 成功后再同步最终 wire body，避免失败重试从已签名 CCH 的 body 继续派生。
 		if err := replaceBody(lastWireBody); err != nil {
 			return nil, err
 		}
+	}
+	if prunedToolsTruncated > 0 && c != nil {
+		c.Header("X-Sub2api-Tools-Truncated", strconv.Itoa(prunedToolsTruncated))
 	}
 
 	// 触发上游接受回调（提前释放串行锁，不等流完成）
@@ -1180,19 +1234,16 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 }
 
 // sseStreamErrorEventFailover 把上游 HTTP 200 + SSE 流体内的 event:error 帧转为
-// UpstreamFailoverError：尚未向客户端写出内容且错误类型为 overloaded_error 时按 529
-// 处理并触发账号侧副作用，其余按 403；同时登记 stream_error 运维记录。
+// UpstreamFailoverError：
+//   - 缺少 thought_signature / 工具声明超限：跨平台兼容性失败，不罚账号健康，
+//     排除当前平台并允许 failover 成功后覆写粘性绑定；
+//   - 尚未向客户端写出内容且错误类型为 overloaded_error 时按 529 处理并触发账号侧副作用；
+//   - 其余按 403；同时登记运维记录。
 func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, rawData, model string, outputStarted bool) *UpstreamFailoverError {
 	body := []byte(rawData)
-	semanticStatus := http.StatusForbidden
-	if !outputStarted && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
-		semanticStatus = 529
-		syntheticResp := &http.Response{
-			StatusCode: semanticStatus,
-			Header:     resp.Header.Clone(),
-			Body:       io.NopCloser(bytes.NewReader(body)),
-		}
-		s.handleFailoverSideEffects(ctx, syntheticResp, account, model)
+	reqID := ""
+	if resp != nil {
+		reqID = resp.Header.Get("x-request-id")
 	}
 
 	upstreamMsg := sanitizeUpstreamErrorMessage(
@@ -1208,6 +1259,77 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		upstreamDetail = truncateString(rawData, maxBytes)
 	}
 
+	if isMissingThoughtSignatureError(body) {
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			ProxyID:            opsUpstreamProxyID(account),
+			ProxyName:          opsUpstreamProxyName(account),
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: http.StatusBadRequest,
+			UpstreamRequestID:  reqID,
+			Kind:               "compat_thought_signature_failover",
+			Message:            upstreamMsg,
+			Detail:             upstreamDetail,
+		})
+		logger.LegacyPrintf("service.gateway",
+			"[Forward] SSE missing thought_signature error in stream (cross-platform failover): Account=%d(%s) Platform=%s RequestID=%s Body=%s",
+			account.ID, account.Name, account.Platform, reqID,
+			truncateString(rawData, 1000),
+		)
+		return &UpstreamFailoverError{
+			StatusCode:            http.StatusBadRequest,
+			ResponseBody:          body,
+			Stage:                 GatewayFailureStageRequestCompatibility,
+			Reason:                GatewayFailureReason("missing_thought_signature"),
+			ExcludePlatform:       account.Platform,
+			RebindStickyOnSuccess: true,
+		}
+	}
+
+	if isTooManyFunctionDeclarationsError(body) {
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			ProxyID:            opsUpstreamProxyID(account),
+			ProxyName:          opsUpstreamProxyName(account),
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: http.StatusBadRequest,
+			UpstreamRequestID:  reqID,
+			Kind:               "compat_too_many_tools_failover",
+			Message:            upstreamMsg,
+			Detail:             upstreamDetail,
+		})
+		logger.LegacyPrintf("service.gateway",
+			"[Forward] SSE too many function declarations error in stream (failover): Account=%d(%s) Platform=%s RequestID=%s Body=%s",
+			account.ID, account.Name, account.Platform, reqID,
+			truncateString(rawData, 1000),
+		)
+		return &UpstreamFailoverError{
+			StatusCode:            http.StatusBadRequest,
+			ResponseBody:          body,
+			Stage:                 GatewayFailureStageRequestCompatibility,
+			Reason:                GatewayFailureReason("too_many_function_declarations"),
+			ExcludePlatform:       account.Platform,
+			RebindStickyOnSuccess: true,
+		}
+	}
+
+	semanticStatus := http.StatusForbidden
+	if !outputStarted && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
+		semanticStatus = 529
+		var header http.Header
+		if resp != nil {
+			header = resp.Header.Clone()
+		}
+		syntheticResp := &http.Response{
+			StatusCode: semanticStatus,
+			Header:     header,
+			Body:       io.NopCloser(bytes.NewReader(body)),
+		}
+		s.handleFailoverSideEffects(ctx, syntheticResp, account, model)
+	}
+
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:            opsUpstreamProxyID(account),
 		ProxyName:          opsUpstreamProxyName(account),
@@ -1215,7 +1337,7 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		AccountID:          account.ID,
 		AccountName:        account.Name,
 		UpstreamStatusCode: semanticStatus,
-		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		UpstreamRequestID:  reqID,
 		Kind:               "stream_error",
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
@@ -1223,7 +1345,7 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 
 	logger.LegacyPrintf("service.gateway",
 		"[Forward] SSE error event in stream: Account=%d(%s) RequestID=%s Body=%s",
-		account.ID, account.Name, resp.Header.Get("x-request-id"),
+		account.ID, account.Name, reqID,
 		truncateString(rawData, 1000),
 	)
 

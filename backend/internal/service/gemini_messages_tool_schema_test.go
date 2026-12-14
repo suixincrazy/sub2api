@@ -107,8 +107,8 @@ func requireOnlyVertexSchemaFields(t *testing.T, path string, node any) {
 	}
 }
 
-func TestConvertClaudeToolsToGeminiTools_SendsOnlyVertexSchemaFieldsAndKeepsEveryTool(t *testing.T) {
-	// Shapes that zod-generated MCP tool schemas produce, plus a deferred tool.
+func TestConvertClaudeToolsToGeminiTools_SendsOnlyVertexSchemaFieldsAndDropsUnrevealedDeferredTool(t *testing.T) {
+	// Shapes that zod-generated MCP tool schemas produce, plus an unrevealed deferred tool.
 	toolsJSON := `[
 		{"name":"render_flow","description":"Render a flow.","input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{
 			"vars":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"string","minLength":1}},
@@ -136,9 +136,10 @@ func TestConvertClaudeToolsToGeminiTools_SendsOnlyVertexSchemaFieldsAndKeepsEver
 
 	require.Len(t, first, 1)
 	decls := first[0].(map[string]any)["functionDeclarations"].([]any)
-	require.Len(t, decls, 3)
+	require.Len(t, decls, 2)
 	for _, decl := range decls {
 		d := decl.(map[string]any)
+		require.NotEqual(t, "DeferredToolPlaceholder", d["name"])
 		requireOnlyVertexSchemaFields(t, d["name"].(string), d["parameters"])
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -771,33 +770,112 @@ func sseEventNeedsJSONParse(eventName string, data []byte, useNoopDeltaKeepalive
 	return bytes.Contains(data, sseUsageFieldBytes)
 }
 
+// defaultStreamFirstContentTimeout caps how long handleStreamingResponse waits
+// for the first real content event (excluding upstream pings, comments, and
+// buffered message_start) before aborting and failing over with 504.
+var defaultStreamFirstContentTimeout = 120 * time.Second
+
+// isSSEPingOrEmptyBlock reports whether an SSE block carries no real content
+// (empty/whitespace, comment-only lines, event: ping, or JSON {"type":"ping"}).
+func isSSEPingOrEmptyBlock(block string) bool {
+	trimmed := strings.TrimSpace(block)
+	if trimmed == "" {
+		return true
+	}
+	eventName := ""
+	dataLine := ""
+	hasNonCommentLine := false
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || strings.HasPrefix(l, ":") {
+			continue
+		}
+		hasNonCommentLine = true
+		if strings.HasPrefix(l, "event:") {
+			eventName = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(l, "event:")))
+			continue
+		}
+		if dataLine == "" && strings.HasPrefix(l, "data:") {
+			dataLine = strings.TrimSpace(strings.TrimPrefix(l, "data:"))
+		}
+	}
+	if !hasNonCommentLine {
+		return true
+	}
+	if eventName == "ping" {
+		return true
+	}
+	if dataLine == "" {
+		return eventName == ""
+	}
+	if dataLine != "[DONE]" && strings.EqualFold(strings.TrimSpace(gjson.Get(dataLine, "type").String()), "ping") {
+		return true
+	}
+	return false
+}
+
+// isSSEMessageStartBlock reports whether an SSE block represents an Anthropic
+// message_start prelude event.
+func isSSEMessageStartBlock(block string) bool {
+	trimmed := strings.TrimSpace(block)
+	if trimmed == "" {
+		return false
+	}
+	eventName := ""
+	dataLine := ""
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "event:") {
+			eventName = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(l, "event:")))
+			continue
+		}
+		if dataLine == "" && strings.HasPrefix(l, "data:") {
+			dataLine = strings.TrimSpace(strings.TrimPrefix(l, "data:"))
+		}
+	}
+	if eventName == "message_start" {
+		return true
+	}
+	if dataLine != "" && dataLine != "[DONE]" && strings.EqualFold(strings.TrimSpace(gjson.Get(dataLine, "type").String()), "message_start") {
+		return true
+	}
+	return false
+}
+
 func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	// 更新5h窗口状态
-	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
-
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-
-	// 设置SSE响应头
-	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-	c.Header("X-Accel-Buffering", "no")
-
-	// 透传其他响应头
-	if v := resp.Header.Get("x-request-id"); v != "" {
-		c.Header("x-request-id", v)
+	if s.rateLimitService != nil {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
+	}
+
+	headersWritten := false
+	ensureSSEHeaders := func() {
+		if headersWritten {
+			return
+		}
+		headersWritten = true
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		// 设置SSE响应头
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		// 透传其他响应头
+		if v := resp.Header.Get("x-request-id"); v != "" {
+			c.Header("x-request-id", v)
+		}
 	}
 
 	usage := &ClaudeUsage{}
@@ -816,7 +894,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		line string
 		err  error
 	}
-	// 独立 goroutine 读取上游，避免读取阻塞导致超时/keepalive无法处理
+	// 独立 goroutine 读取上游，避免读取阻塞导致超时/keepalive无法处理。
+	// 不在此处更新活跃时间戳，防止上游仅持续发送 ping/注释帧绕过超时检测。
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
 	queueBudget := newSSEQueueBudget(s.cfg)
@@ -832,13 +911,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			return false
 		}
 	}
-	var lastReadAt int64
-	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
 		for scanner.Scan() {
-			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: scanner.Text()}) {
 				return
 			}
@@ -853,10 +929,43 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
 		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
 	}
-	// 仅监控上游数据间隔超时，避免下游写入阻塞导致误判
+	// 首内容超时：在首个真实内容事件到来之前，忽略上游 ping/注释并暂存 message_start，
+	// 超时直接中止上游并以 0 字节写出状态返回 504 UpstreamFailoverError 触发无感换号。
+	firstContentTimeout := defaultStreamFirstContentTimeout
+	if streamInterval > 0 && streamInterval < firstContentTimeout {
+		firstContentTimeout = streamInterval
+	}
+	firstContentTimer := time.NewTimer(firstContentTimeout)
+	defer func() {
+		if !firstContentTimer.Stop() {
+			select {
+			case <-firstContentTimer.C:
+			default:
+			}
+		}
+	}()
+	firstContentCh := firstContentTimer.C
+	stopFirstContentTimer := func() {
+		if firstContentCh == nil {
+			return
+		}
+		if !firstContentTimer.Stop() {
+			select {
+			case <-firstContentTimer.C:
+			default:
+			}
+		}
+		firstContentCh = nil
+	}
+
+	// 仅监控上游真实事件数据间隔超时，避免 ping 续命或下游写入阻塞导致误判。
 	var intervalTicker *time.Ticker
 	if streamInterval > 0 {
-		intervalTicker = time.NewTicker(streamInterval)
+		checkInterval := streamInterval
+		if checkInterval > 10*time.Second {
+			checkInterval = 10 * time.Second
+		}
+		intervalTicker = time.NewTicker(checkInterval)
 		defer intervalTicker.Stop()
 	}
 	var intervalCh <-chan time.Time
@@ -879,6 +988,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		keepaliveCh = keepaliveTimer.C
 	}
 	lastDataAt := time.Now()
+	realContentStarted := false
+	lastRealEventAt := time.Now()
+	bufferedPreContent := make([]string, 0, 2)
 	resetKeepaliveTimer := func() {
 		if keepaliveTimer == nil {
 			return
@@ -916,6 +1028,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			// json.Marshal 不可能在已知 string-only 输入上失败，保守 fallback
 			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
 		}
+		ensureSSEHeaders()
 		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
 		flusher.Flush()
 	}
@@ -1151,6 +1264,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		if clientDisconnected {
 			return
 		}
+		ensureSSEHeaders()
 		if _, werr := io.WriteString(w, reverseToolNamesIfPresentString(c, block)); werr != nil {
 			markDisconnected()
 			return
@@ -1165,6 +1279,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		if clientDisconnected {
 			return
 		}
+		ensureSSEHeaders()
 		if _, werr := io.WriteString(w, prefix); werr != nil {
 			markDisconnected()
 			return
@@ -1182,6 +1297,42 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		resetKeepaliveTimer()
 	}
 
+	emitOutputBlock := func(block string) {
+		if toolNameRestorer == nil {
+			writeRestoredBlock(block)
+			return
+		}
+		dataAt := strings.Index(block, "data:")
+		if dataAt < 0 {
+			writeRestoredBlock(block)
+			return
+		}
+		start := dataAt + len("data:")
+		if start < len(block) && block[start] == ' ' {
+			start++
+		}
+		end := len(block) - len("\n\n")
+		if end < start {
+			end = len(block)
+		}
+		payload := streamEventBytes(block[start:end])
+		var restored [2][]byte
+		n := toolNameRestorer.restoreInto(payload, &restored)
+		for i, ev := range restored[:n] {
+			if i == n-1 && bytes.Equal(ev, payload) {
+				writeRestoredBlock(block)
+				continue
+			}
+			prefix := block[:start]
+			if i == 0 && n == 2 {
+				// out[0] 是按约定补发的 carry，永远是 content_block_delta；
+				// 原事件（stop 或别的 delta）的 event 行不能套在它上面。
+				prefix = "event: content_block_delta\ndata: "
+			}
+			writeRestoredParts(prefix, ev)
+		}
+	}
+
 	for {
 		select {
 		case ev, ok := <-events:
@@ -1189,6 +1340,13 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
+				// 极少数合法的空 message_start-only 响应在干净 EOF 时补刷暂存的 message_start。
+				if !realContentStarted && len(bufferedPreContent) > 0 {
+					for _, buffered := range bufferedPreContent {
+						emitOutputBlock(buffered)
+					}
+					bufferedPreContent = bufferedPreContent[:0]
+				}
 				// 上游完成，返回结果
 				flushCarry()
 				if !sawTerminalEvent {
@@ -1257,66 +1415,90 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					if clientDisconnected {
 						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
 					}
-					flushCarry()
+					if realContentStarted {
+						flushCarry()
+					}
 					return nil, err
 				}
 
-				// usage 与首 token 时间按原事件算一次，还原器可能把这一事件拆成多个块或整段扣住。
-				if data != "" {
-					if firstTokenMs == nil && data != "[DONE]" {
+				allPingOrEmpty := true
+				for _, block := range outputBlocks {
+					if !isSSEPingOrEmptyBlock(block) {
+						allPingOrEmpty = false
+						break
+					}
+				}
+				if allPingOrEmpty {
+					// ping / 注释块不得刷新 lastRealEventAt，防止上游仅发 ping 绕过超时。
+					if !realContentStarted {
+						// 首内容前静默丢弃，不写 w、不 flush、不记 firstTokenMs。
+						continue
+					}
+					for _, block := range outputBlocks {
+						emitOutputBlock(block)
+					}
+					continue
+				}
+
+				// 仅在收到非 ping、非空注释的真实 SSE 事件时刷新活跃时间。
+				lastRealEventAt = time.Now()
+				if data != "" && usagePatch != nil {
+					mergeSSEUsagePatch(usage, usagePatch)
+				}
+
+				if !realContentStarted {
+					if len(outputBlocks) > 0 && isSSEMessageStartBlock(outputBlocks[0]) {
+						// 首内容前暂存 message_start，避免紧随其后的 event:error 无法无感 failover。
+						bufferedPreContent = append(bufferedPreContent, outputBlocks...)
+						continue
+					}
+
+					// 首个真实内容事件到达：记录首 token 耗时、停首内容定时器，先刷暂存的 message_start 再写当前事件。
+					realContentStarted = true
+					stopFirstContentTimer()
+					if data != "" && firstTokenMs == nil && data != "[DONE]" {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}
-					if usagePatch != nil {
-						mergeSSEUsagePatch(usage, usagePatch)
+					for _, buffered := range bufferedPreContent {
+						emitOutputBlock(buffered)
 					}
+					bufferedPreContent = bufferedPreContent[:0]
+					for _, block := range outputBlocks {
+						emitOutputBlock(block)
+					}
+					continue
 				}
 
-				if toolNameRestorer == nil {
-					for _, block := range outputBlocks {
-						writeRestoredBlock(block)
-					}
-				} else {
-					for _, block := range outputBlocks {
-						dataAt := strings.Index(block, "data:")
-						if dataAt < 0 {
-							writeRestoredBlock(block)
-							continue
-						}
-						start := dataAt + len("data:")
-						if start < len(block) && block[start] == ' ' {
-							start++
-						}
-						end := len(block) - len("\n\n")
-						if end < start {
-							end = len(block)
-						}
-						payload := streamEventBytes(block[start:end])
-						var restored [2][]byte
-						n := toolNameRestorer.restoreInto(payload, &restored)
-						for i, ev := range restored[:n] {
-							if i == n-1 && bytes.Equal(ev, payload) {
-								writeRestoredBlock(block)
-								continue
-							}
-							prefix := block[:start]
-							if i == 0 && n == 2 {
-								// out[0] 是按约定补发的 carry，永远是 content_block_delta；
-								// 原事件（stop 或别的 delta）的 event 行不能套在它上面。
-								prefix = "event: content_block_delta\ndata: "
-							}
-							writeRestoredParts(prefix, ev)
-						}
-					}
+				// usage 与首 token 时间按原事件算一次，还原器可能把这一事件拆成多个块或整段扣住。
+				if data != "" && firstTokenMs == nil && data != "[DONE]" {
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
+				}
+				for _, block := range outputBlocks {
+					emitOutputBlock(block)
 				}
 				continue
 			}
 
 			pendingEventLines = append(pendingEventLines, line)
 
+		case <-firstContentCh:
+			// 首内容前超时：中止上游读取，以 0 字节写出状态返回 504 UpstreamFailoverError 触发无感换号。
+			_ = resp.Body.Close()
+			logger.LegacyPrintf("service.gateway", "Stream first content timeout before real content: account=%d model=%s timeout=%s", account.ID, originalModel, firstContentTimeout)
+			return nil, &UpstreamFailoverError{
+				StatusCode:   http.StatusGatewayTimeout,
+				Stage:        GatewayFailureStageInference,
+				Reason:       GatewayFailureReason("stream_first_content_timeout"),
+				ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"upstream stream timed out before first content"}}`),
+			}
+
 		case <-intervalCh:
-			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
-			if time.Since(lastRead) < streamInterval {
+			if !realContentStarted {
+				continue
+			}
+			if time.Since(lastRealEventAt) < streamInterval {
 				continue
 			}
 			if clientDisconnected {
@@ -1335,6 +1517,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if clientDisconnected {
 				continue
 			}
+			if !realContentStarted {
+				resetKeepaliveTimer()
+				continue
+			}
 			if time.Since(lastDataAt) < keepaliveInterval {
 				resetKeepaliveTimer()
 				continue
@@ -1345,6 +1531,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					keepaliveBlock = block
 				}
 			}
+			ensureSSEHeaders()
 			if _, werr := fmt.Fprint(w, keepaliveBlock); werr != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.gateway", "Client disconnected during keepalive ping, continuing to drain upstream for billing")
