@@ -1021,7 +1021,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
 			})
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
+			failoverErr := &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
+			if isGeminiSensitiveWordsError(resp.StatusCode, respBody) {
+				failoverErr.Stage = GatewayFailureStageRequestCompatibility
+				failoverErr.RebindStickyOnSuccess = true
+			}
+			return nil, failoverErr
 		}
 		upstreamReqID := resp.Header.Get(requestIDHeader)
 		if upstreamReqID == "" {
@@ -1577,7 +1582,12 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
 			})
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: evBody}
+			failoverErr := &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: evBody}
+			if isGeminiSensitiveWordsError(resp.StatusCode, evBody) {
+				failoverErr.Stage = GatewayFailureStageRequestCompatibility
+				failoverErr.RebindStickyOnSuccess = true
+			}
+			return nil, failoverErr
 		}
 
 		return nil, s.writeGeminiNativeUpstreamError(c, account, resp, respBody, requestID, isOAuth)
@@ -1673,6 +1683,10 @@ func (s *GeminiMessagesCompatService) checkErrorPolicyInLoop(
 		Header:     resp.Header.Clone(),
 		Body:       io.NopCloser(bytes.NewReader(body)),
 	}
+	if isGeminiSensitiveWordsError(resp.StatusCode, body) {
+		policy := ErrorPolicyNone
+		return &policy, rebuilt
+	}
 	policy := s.rateLimitService.CheckErrorPolicy(ctx, account, resp.StatusCode, body, mappedModel)
 	return &policy, rebuilt
 }
@@ -1684,6 +1698,9 @@ func (s *GeminiMessagesCompatService) checkErrorPolicyInLoop(
 func (s *GeminiMessagesCompatService) finalErrorPolicy(
 	ctx context.Context, account *Account, statusCode int, body []byte, mappedModel string, checked *ErrorPolicyResult,
 ) ErrorPolicyResult {
+	if isGeminiSensitiveWordsError(statusCode, body) {
+		return ErrorPolicyNone
+	}
 	if checked != nil {
 		return *checked
 	}
@@ -1770,11 +1787,17 @@ func (s *GeminiMessagesCompatService) skippedErrorPolicyFailoverError(c *gin.Con
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
-	return &UpstreamFailoverError{
+	failoverErr := &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           respBody,
 		RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode),
 	}
+	if isGeminiSensitiveWordsError(statusCode, respBody) {
+		failoverErr.Stage = GatewayFailureStageRequestCompatibility
+		failoverErr.RebindStickyOnSuccess = true
+		failoverErr.RetryableOnSameAccount = false
+	}
+	return failoverErr
 }
 
 // boundCacheUpstreamPassthroughError 构造绑定显式缓存的请求在上游网关账号上收到 429 / 5xx 时的 failover 错误。
@@ -1903,11 +1926,19 @@ func (s *GeminiMessagesCompatService) recordGeminiNativeUpstreamError(c *gin.Con
 	return upstreamMsg
 }
 
+func isGeminiSensitiveWordsError(statusCode int, respBody []byte) bool {
+	return statusCode >= http.StatusInternalServerError &&
+		strings.Contains(strings.ToLower(string(respBody)), "sensitive words detected")
+}
+
 // geminiEffectiveMaxAttempts returns the per-account attempt cap for a retryable upstream status.
 // For API-key 429 bursts without an explicit positive Retry-After, cap same-account retries to at most
 // 1 retry (2 total attempts) so requests fail over quickly to a sibling Gemini account instead of
 // burning ~22s across 4 retries on a single rate-limited key.
 func geminiEffectiveMaxAttempts(account *Account, statusCode int, headers http.Header, respBody []byte, maxAttempts int) int {
+	if isGeminiSensitiveWordsError(statusCode, respBody) {
+		return 1
+	}
 	if statusCode == http.StatusTooManyRequests && account != nil && account.Type == AccountTypeAPIKey {
 		if delay, ok := parseUpstreamRetryAfterDelay(headers, respBody); !ok || delay <= 0 {
 			if maxAttempts > 2 {

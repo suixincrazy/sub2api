@@ -189,6 +189,41 @@ func TestGeminiForward_APIKey429WithoutRetryAfterCapsToSingleRetry(t *testing.T)
 	require.Equal(t, 2, upstream.calls, "API-key 429 without Retry-After should do at most 1 retry (2 total attempts)")
 }
 
+func TestGeminiEffectiveMaxAttempts_SensitiveWordsNoRetry(t *testing.T) {
+	got := geminiEffectiveMaxAttempts(
+		geminiSameAccountRetryTestAccount(),
+		http.StatusInternalServerError,
+		http.Header{},
+		[]byte(`{"error":{"message":"sensitive words detected (request id: abc)"}}`),
+		5,
+	)
+	require.Equal(t, 1, got)
+}
+
+func TestGeminiForward_SensitiveWordsImmediateCompatFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	svc, upstream, _ := newGeminiSingleCheckService(geminiSequenceUpstreamResponse{
+		status: http.StatusInternalServerError,
+		body:   `{"error":{"code":500,"message":"sensitive words detected (request id: abc)"}}`,
+	})
+	svc.cfg.Gateway.MaxSameAccountRetriesGemini = 4
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	body := []byte(`{"model":"gemini-2.5-flash","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+
+	_, err := svc.Forward(context.Background(), c, geminiSameAccountRetryTestAccount(), body)
+	var failoverErr *UpstreamFailoverError
+	require.True(t, errors.As(err, &failoverErr), "expected UpstreamFailoverError, got %T: %v", err, err)
+	require.Equal(t, http.StatusInternalServerError, failoverErr.StatusCode)
+	require.Equal(t, GatewayFailureStageRequestCompatibility, failoverErr.Stage)
+	require.True(t, failoverErr.RebindStickyOnSuccess)
+	require.Empty(t, failoverErr.ExcludePlatform, "sensitive words is upstream-account specific and must not exclude sibling Gemini accounts")
+	require.Equal(t, 1, upstream.calls, "sensitive words 500 must fail over immediately without same-account retries")
+}
+
 func TestConvertClaudeToolsToGeminiToolsWithContext_DeferLoadingAndCap512(t *testing.T) {
 	t.Run("filters unrevealed deferred tools and keeps tool_reference revealed tools", func(t *testing.T) {
 		tools := []any{

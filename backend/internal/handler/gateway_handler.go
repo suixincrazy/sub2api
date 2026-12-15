@@ -351,6 +351,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	if platform == service.PlatformGemini {
 		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
+		attemptedAccountIDs := make([]int64, 0, 4)
+		recordAttemptedAccount := func(id int64) {
+			if id <= 0 {
+				return
+			}
+			for _, existing := range attemptedAccountIDs {
+				if existing == id {
+					return
+				}
+			}
+			attemptedAccountIDs = append(attemptedAccountIDs, id)
+		}
 
 		// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
 		// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
@@ -401,6 +413,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			recordAttemptedAccount(account.ID)
 			if fs.IsPlatformExcluded(account.Platform) {
 				releaseCompositePoolSelection(selection)
 				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
@@ -593,6 +606,30 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if account.IsAnthropicOAuthOrSetupToken() && account.GetBaseRPM() > 0 {
 				if err := h.gatewayService.IncrementAccountRPM(c.Request.Context(), account.ID); err != nil {
 					reqLog.Warn("gateway.rpm_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+				}
+			}
+			if fs.RebindStickyOnSuccess && sessionKey != "" && sessionBoundAccountID > 0 && sessionBoundAccountID != account.ID {
+				failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs)+1)
+				appendFailedOverID := func(id int64) {
+					if id <= 0 || id == account.ID {
+						return
+					}
+					for _, existing := range failedOverAccountIDs {
+						if existing == id {
+							return
+						}
+					}
+					failedOverAccountIDs = append(failedOverAccountIDs, id)
+				}
+				for _, attemptedID := range attemptedAccountIDs {
+					appendFailedOverID(attemptedID)
+				}
+				appendFailedOverID(sessionBoundAccountID)
+				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+				bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, apiKey.GroupID, sessionKey, account.ID, failedOverAccountIDs)
+				cancelBind()
+				if bindErr != nil {
+					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
 				}
 			}
 

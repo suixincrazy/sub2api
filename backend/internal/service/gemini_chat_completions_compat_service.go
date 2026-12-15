@@ -180,7 +180,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 			if resp.StatusCode == http.StatusTooManyRequests {
 				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			}
-			if attempt < maxAttempts {
+			effectiveMaxAttempts := geminiEffectiveMaxAttempts(account, resp.StatusCode, resp.Header, respBody, maxAttempts)
+			if attempt < effectiveMaxAttempts {
 				upstreamReqID := resp.Header.Get(requestIDHeader)
 				if upstreamReqID == "" {
 					upstreamReqID = resp.Header.Get("x-goog-request-id")
@@ -250,11 +251,17 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})
-			return nil, &UpstreamFailoverError{
+			failoverErr := &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           evBody,
 				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
+			if isGeminiSensitiveWordsError(resp.StatusCode, evBody) {
+				failoverErr.Stage = GatewayFailureStageRequestCompatibility
+				failoverErr.RebindStickyOnSuccess = true
+				failoverErr.RetryableOnSameAccount = false
+			}
+			return nil, failoverErr
 		}
 
 		if policy == ErrorPolicySkipped && account.IsCustomErrorCodesEnabled() {

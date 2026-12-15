@@ -52,6 +52,7 @@ func evaluateStickyPreemption(
 	samePriorityRotateEnabled bool,
 	minIdle time.Duration,
 	now time.Time,
+	allowCrossPlatform ...bool,
 ) stickyPreemptionDecision {
 	if !higherPriorityEnabled && !samePriorityRotateEnabled {
 		return stickyPreemptionDecision{}
@@ -59,6 +60,7 @@ func evaluateStickyPreemption(
 	if bound.ID <= 0 {
 		return stickyPreemptionDecision{}
 	}
+	crossPlatformAllowed := len(allowCrossPlatform) > 0 && allowCrossPlatform[0]
 
 	var bestHigher, bestRotate *stickyPreemptionCandidate
 	for i := range candidates {
@@ -66,9 +68,7 @@ func evaluateStickyPreemption(
 		if cand.ID == bound.ID || cand.ID <= 0 {
 			continue
 		}
-		// 仅允许同平台粘性抢占：避免会话中途在协议不兼容平台之间被强行切换
-		// （例如 gemini <-> anthropic 触发 thought_signature 缺失）；跨平台 failover 与新会话路由不受影响。
-		if bound.Platform != "" && cand.Platform != "" && cand.Platform != bound.Platform {
+		if !crossPlatformAllowed && bound.Platform != "" && cand.Platform != "" && cand.Platform != bound.Platform {
 			continue
 		}
 
@@ -269,6 +269,7 @@ func (s *GatewayService) maybePreemptGatewaySticky(
 	if len(candidates) == 0 {
 		return false
 	}
+	allowCrossPlatform := GenericCompositePoolActive(ctx)
 	decision := evaluateStickyPreemption(
 		stickyPreemptionCandidateFromAccount(boundAccount),
 		candidates,
@@ -276,6 +277,7 @@ func (s *GatewayService) maybePreemptGatewaySticky(
 		pc.samePriorityRotate,
 		pc.minIdle,
 		time.Now(),
+		allowCrossPlatform,
 	)
 	if !decision.preempt {
 		return false
@@ -316,6 +318,7 @@ func (s *GatewayService) maybePreemptGatewayStickyAmong(
 	if len(pool) == 0 {
 		return false
 	}
+	allowCrossPlatform := GenericCompositePoolActive(ctx)
 	decision := evaluateStickyPreemption(
 		stickyPreemptionCandidateFromAccount(boundAccount),
 		pool,
@@ -323,6 +326,7 @@ func (s *GatewayService) maybePreemptGatewayStickyAmong(
 		pc.samePriorityRotate,
 		pc.minIdle,
 		time.Now(),
+		allowCrossPlatform,
 	)
 	if !decision.preempt {
 		return false
@@ -432,6 +436,7 @@ func (s *OpenAIGatewayService) maybePreemptOpenAISticky(
 	if len(candidates) == 0 {
 		return false
 	}
+	allowCrossPlatform := GenericCompositePoolActive(ctx)
 	decision := evaluateStickyPreemption(
 		stickyPreemptionCandidateFromAccount(boundAccount),
 		candidates,
@@ -439,6 +444,7 @@ func (s *OpenAIGatewayService) maybePreemptOpenAISticky(
 		pc.samePriorityRotate,
 		pc.minIdle,
 		time.Now(),
+		allowCrossPlatform,
 	)
 	if !decision.preempt {
 		return false

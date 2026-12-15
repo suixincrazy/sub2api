@@ -117,3 +117,30 @@ func TestHandleFailoverError_RequestCompatibilityRespectsMaxSwitches(t *testing.
 	require.Contains(t, fs.FailedAccountIDs, int64(11))
 	require.Empty(t, mock.calls)
 }
+
+func TestHandleFailoverError_SensitiveWords500SkipsStickyRetryAndKeepsPlatform(t *testing.T) {
+	mock := &mockTempUnscheduler{}
+	fs := newStickyTestState(19)
+	compat500 := &service.UpstreamFailoverError{
+		StatusCode:            http.StatusInternalServerError,
+		Stage:                 service.GatewayFailureStageRequestCompatibility,
+		RebindStickyOnSuccess: true,
+	}
+
+	action := fs.HandleFailoverError(
+		context.Background(),
+		mock,
+		19,
+		service.PlatformGemini,
+		3,
+		compat500,
+	)
+	require.Equal(t, FailoverContinue, action)
+	require.Zero(t, fs.stickyRetryCount, "sensitive words 500 must skip sticky same-account retry")
+	require.Zero(t, fs.SameAccountRetryCount[19])
+	require.False(t, fs.IsPlatformExcluded(service.PlatformGemini), "must still allow sibling Gemini accounts")
+	require.True(t, fs.RebindStickyOnSuccess)
+	require.Contains(t, fs.FailedAccountIDs, int64(19))
+	require.Equal(t, 1, fs.SwitchCount)
+	require.Empty(t, mock.calls)
+}
