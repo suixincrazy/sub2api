@@ -35,7 +35,6 @@ type stickyPreemptionDecision struct {
 // 使 anthropic / openai 两条路径可以复用同一套判定逻辑。
 type stickyPreemptionCandidate struct {
 	ID         int64
-	Platform   string
 	Priority   int
 	LastUsedAt *time.Time
 }
@@ -52,7 +51,6 @@ func evaluateStickyPreemption(
 	samePriorityRotateEnabled bool,
 	minIdle time.Duration,
 	now time.Time,
-	allowCrossPlatform ...bool,
 ) stickyPreemptionDecision {
 	if !higherPriorityEnabled && !samePriorityRotateEnabled {
 		return stickyPreemptionDecision{}
@@ -60,15 +58,11 @@ func evaluateStickyPreemption(
 	if bound.ID <= 0 {
 		return stickyPreemptionDecision{}
 	}
-	crossPlatformAllowed := len(allowCrossPlatform) > 0 && allowCrossPlatform[0]
 
 	var bestHigher, bestRotate *stickyPreemptionCandidate
 	for i := range candidates {
 		cand := &candidates[i]
 		if cand.ID == bound.ID || cand.ID <= 0 {
-			continue
-		}
-		if !crossPlatformAllowed && bound.Platform != "" && cand.Platform != "" && cand.Platform != bound.Platform {
 			continue
 		}
 
@@ -168,7 +162,7 @@ func stickyPreemptionCandidatesFromAccounts(accounts []*Account) []stickyPreempt
 		if acc == nil {
 			continue
 		}
-		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
+		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
 	}
 	return out
 }
@@ -178,7 +172,7 @@ func stickyPreemptionCandidateFromAccount(acc *Account) stickyPreemptionCandidat
 	if acc == nil {
 		return stickyPreemptionCandidate{}
 	}
-	return stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt}
+	return stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt}
 }
 
 // stickyPreemptionConfig 从调度配置读取三个开关，集中一处便于两条路径共用。
@@ -239,7 +233,7 @@ func (s *GatewayService) gatewayStickyPreemptionCandidates(
 		if !s.isAccountSchedulableForRPM(ctx, acc, false) {
 			continue
 		}
-		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
+		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
 	}
 	return out
 }
@@ -269,7 +263,6 @@ func (s *GatewayService) maybePreemptGatewaySticky(
 	if len(candidates) == 0 {
 		return false
 	}
-	allowCrossPlatform := GenericCompositePoolActive(ctx)
 	decision := evaluateStickyPreemption(
 		stickyPreemptionCandidateFromAccount(boundAccount),
 		candidates,
@@ -277,7 +270,6 @@ func (s *GatewayService) maybePreemptGatewaySticky(
 		pc.samePriorityRotate,
 		pc.minIdle,
 		time.Now(),
-		allowCrossPlatform,
 	)
 	if !decision.preempt {
 		return false
@@ -318,7 +310,6 @@ func (s *GatewayService) maybePreemptGatewayStickyAmong(
 	if len(pool) == 0 {
 		return false
 	}
-	allowCrossPlatform := GenericCompositePoolActive(ctx)
 	decision := evaluateStickyPreemption(
 		stickyPreemptionCandidateFromAccount(boundAccount),
 		pool,
@@ -326,7 +317,6 @@ func (s *GatewayService) maybePreemptGatewayStickyAmong(
 		pc.samePriorityRotate,
 		pc.minIdle,
 		time.Now(),
-		allowCrossPlatform,
 	)
 	if !decision.preempt {
 		return false
@@ -402,7 +392,7 @@ func (s *OpenAIGatewayService) openaiStickyPreemptionCandidates(
 			s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact) {
 			continue
 		}
-		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Platform: acc.Platform, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
+		out = append(out, stickyPreemptionCandidate{ID: acc.ID, Priority: acc.Priority, LastUsedAt: acc.LastUsedAt})
 	}
 	return out
 }
@@ -436,7 +426,6 @@ func (s *OpenAIGatewayService) maybePreemptOpenAISticky(
 	if len(candidates) == 0 {
 		return false
 	}
-	allowCrossPlatform := GenericCompositePoolActive(ctx)
 	decision := evaluateStickyPreemption(
 		stickyPreemptionCandidateFromAccount(boundAccount),
 		candidates,
@@ -444,7 +433,6 @@ func (s *OpenAIGatewayService) maybePreemptOpenAISticky(
 		pc.samePriorityRotate,
 		pc.minIdle,
 		time.Now(),
-		allowCrossPlatform,
 	)
 	if !decision.preempt {
 		return false

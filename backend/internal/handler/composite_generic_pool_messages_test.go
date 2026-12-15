@@ -277,12 +277,14 @@ func TestCompositePoolMessagesNoContentBeforeClientTimeout(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "event: ping")
 }
 
-func TestCompositePoolMessagesStallTriesOtherPlatformFirst(t *testing.T) {
-	gemini := poolAnthropicAccount(27, 41011, 2)
+func TestCompositePoolMessagesStallKeepsSamePlatformPriority(t *testing.T) {
+	gemini := poolAnthropicAccount(27, 41011, 1)
 	gemini.Platform = service.PlatformGemini
 	gemini.Credentials["model_mapping"] = map[string]any{"my-model": "gemini-2.5-flash"}
+	primary := poolAnthropicAccount(14, 41011, 0)
+	primary.Platform, primary.Credentials = gemini.Platform, gemini.Credentials
 	h := newCompositePoolMessagesHarness(t, []*service.Account{
-		poolAnthropicAccount(14, 41011, 0), poolAnthropicAccount(8, 41011, 1), gemini,
+		primary, gemini, poolAnthropicAccount(8, 41011, 2),
 	})
 	h.handler.geminiCompatService = service.NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, h.gwUpstream, nil, h.handler.cfg)
 	h.gwUpstream.respond = func(call compositePoolUpstreamCall, _ int) *http.Response {

@@ -113,7 +113,7 @@ func TestHandleStreamingResponse_FivePingsThenError_ZeroBytesAndCompatibilityFai
 	require.NotNil(t, failoverErr)
 	require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
 	require.Equal(t, GatewayFailureStageRequestCompatibility, failoverErr.Stage)
-	require.Equal(t, PlatformAntigravity, failoverErr.ExcludePlatform)
+	require.True(t, failoverErr.ShouldRetryNextAccount())
 	require.True(t, failoverErr.RebindStickyOnSuccess)
 	require.False(t, failoverErr.ShouldReportAccountScheduleFailure(), "compatibility failure must not penalize account health")
 	require.Equal(t, 0, repo.tempCalls)
@@ -314,7 +314,7 @@ func TestForwardAndPassthrough_HTTP400MissingThoughtSignatureAndReactiveToolPrun
 			require.True(t, errors.As(err, &failoverErr), "expected UpstreamFailoverError, got %v", err)
 			require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
 			require.Equal(t, GatewayFailureStageRequestCompatibility, failoverErr.Stage)
-			require.Equal(t, PlatformAnthropic, failoverErr.ExcludePlatform)
+			require.True(t, failoverErr.ShouldRetryNextAccount())
 			require.True(t, failoverErr.RebindStickyOnSuccess)
 			require.False(t, failoverErr.ShouldReportAccountScheduleFailure())
 			require.Equal(t, 0, repo.tempCalls)
@@ -449,7 +449,7 @@ func TestForward_MissingThoughtSignature_ReactiveRepairOn400AndPreContentSSE(t *
 		require.Contains(t, rec.Body.String(), `"text":"recovered"`)
 	})
 
-	t.Run("second pre-content SSE missing thought_signature falls back to ExcludePlatform failover", func(t *testing.T) {
+	t.Run("second pre-content SSE missing thought_signature falls back to account failover", func(t *testing.T) {
 		upstream := &precontentTestUpstream{
 			handler: func(_ int, _ *http.Request, _ []byte) (*http.Response, error) {
 				return &http.Response{
@@ -485,7 +485,7 @@ func TestForward_MissingThoughtSignature_ReactiveRepairOn400AndPreContentSSE(t *
 		require.Error(t, err)
 		var failoverErr *UpstreamFailoverError
 		require.True(t, errors.As(err, &failoverErr))
-		require.Equal(t, PlatformAnthropic, failoverErr.ExcludePlatform)
+		require.True(t, failoverErr.ShouldRetryNextAccount())
 		require.Equal(t, 2, len(upstream.requests))
 		require.Zero(t, rec.Body.Len())
 	})

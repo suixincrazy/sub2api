@@ -538,7 +538,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 					_ = resp.Body.Close()
 
 					// (a) 缺少 thought_signature：先尝试对缺失签名的历史 tool_use 响应式补齐占位签名并同号重试一次；
-					// 若已重试过或无可修复块，则视为跨平台历史不兼容，不罚账号健康并排除当前平台。
+					// 若已重试过或无可修复块，则按请求兼容性失败换号，不罚账号健康。
 					if isMissingThoughtSignatureError(respBody) {
 						if !retriedThoughtSigRepair && attempt < maxRetryAttempts {
 							if repaired, repairedCount, changed := repairClaudeUnsignedToolUseThoughtSignatures(body); changed {
@@ -570,14 +570,13 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 								return ""
 							}(),
 						})
-						logger.LegacyPrintf("service.gateway", "[Forward] Account %d(%s) platform=%s returned missing thought_signature 400; failing over across platforms without penalizing account",
+						logger.LegacyPrintf("service.gateway", "[Forward] Account %d(%s) platform=%s returned missing thought_signature 400; failing over without penalizing account",
 							account.ID, account.Name, account.Platform)
 						return nil, &UpstreamFailoverError{
 							StatusCode:            http.StatusBadRequest,
 							ResponseBody:          respBody,
 							Stage:                 GatewayFailureStageRequestCompatibility,
 							Reason:                GatewayFailureReason("missing_thought_signature"),
-							ExcludePlatform:       account.Platform,
 							RebindStickyOnSuccess: true,
 						}
 					}
@@ -1287,8 +1286,7 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 
 // sseStreamErrorEventFailover 把上游 HTTP 200 + SSE 流体内的 event:error 帧转为
 // UpstreamFailoverError：
-//   - 缺少 thought_signature / 工具声明超限：跨平台兼容性失败，不罚账号健康，
-//     排除当前平台并允许 failover 成功后覆写粘性绑定；
+//   - 缺少 thought_signature / 工具声明超限：请求兼容性失败，不罚账号健康，允许换号成功后更新粘性绑定；
 //   - 首内容前的流内限流和 overloaded_error 分别按 429、529 处理；
 //   - 其余按 403；同时登记运维记录。
 func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, rawData, model string, outputStarted bool) *UpstreamFailoverError {
@@ -1325,7 +1323,7 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 			Detail:             upstreamDetail,
 		})
 		logger.LegacyPrintf("service.gateway",
-			"[Forward] SSE missing thought_signature error in stream (cross-platform failover): Account=%d(%s) Platform=%s RequestID=%s Body=%s",
+			"[Forward] SSE missing thought_signature error in stream (failover): Account=%d(%s) Platform=%s RequestID=%s Body=%s",
 			account.ID, account.Name, account.Platform, reqID,
 			truncateString(rawData, 1000),
 		)
@@ -1334,7 +1332,6 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 			ResponseBody:          body,
 			Stage:                 GatewayFailureStageRequestCompatibility,
 			Reason:                GatewayFailureReason("missing_thought_signature"),
-			ExcludePlatform:       account.Platform,
 			RebindStickyOnSuccess: true,
 		}
 	}
@@ -1362,7 +1359,6 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 			ResponseBody:          body,
 			Stage:                 GatewayFailureStageRequestCompatibility,
 			Reason:                GatewayFailureReason("too_many_function_declarations"),
-			ExcludePlatform:       account.Platform,
 			RebindStickyOnSuccess: true,
 		}
 	}

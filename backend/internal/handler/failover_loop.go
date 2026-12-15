@@ -218,7 +218,6 @@ type FailoverState struct {
 	SwitchCount           int
 	MaxSwitches           int
 	FailedAccountIDs      map[int64]struct{}
-	ExcludedPlatforms     map[string]struct{}
 	RebindStickyOnSuccess bool
 	LastAttemptElapsed    time.Duration
 	SameAccountRetryCount map[int64]int
@@ -232,12 +231,6 @@ type FailoverState struct {
 	// 请求开始冻结），被清空的账号会被立即重选并再次否决，形成没有任何上游请求、
 	// SwitchCount 也不前进的活锁。清空后必须把它们放回排除集。
 	profitVetoedAccountIDs map[int64]struct{}
-	// platformExcludedAccountIDs 记录因跨平台兼容性排除而被跳过的账号，同样需要在
-	// HandleSelectionExhausted 清空 FailedAccountIDs 后保留，避免非池分组反复重选已排除平台。
-	platformExcludedAccountIDs map[int64]struct{}
-	// LastFailedAccountPlatform 记录最近一次失败尝试对应的账号平台，供复合池耗尽时
-	// 按真实上游平台匹配错误透传规则。
-	LastFailedAccountPlatform string
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
 	profitVetoCount int
 	// selectionExhaustedRetries 本次请求累计的「整档试完 → 退避 → 重选」轮数，
@@ -259,15 +252,6 @@ type FailoverState struct {
 // SetStickyAccount 登记本请求粘性会话绑定的账号，使其瞬时 5xx 先原地退避重试再换号。
 func (s *FailoverState) SetStickyAccount(accountID int64) {
 	s.stickyAccountID = accountID
-}
-
-// IsPlatformExcluded 返回指定平台是否已在本请求内因兼容性失败被整平台排除。
-func (s *FailoverState) IsPlatformExcluded(platform string) bool {
-	if s == nil || platform == "" || len(s.ExcludedPlatforms) == 0 {
-		return false
-	}
-	_, ok := s.ExcludedPlatforms[platform]
-	return ok
 }
 
 // RecordAttemptElapsed 记录最近一次上游转发尝试的耗时，供粘性同号重试门控使用。
@@ -394,33 +378,20 @@ func (s *FailoverState) HandleFailoverError(
 		return FailoverCanceled
 	}
 	s.LastFailoverErr = failoverErr
-	if platform != "" {
-		s.LastFailedAccountPlatform = platform
-	}
 	if failoverErr == nil || !failoverErr.ShouldRetryNextAccount() {
 		return FailoverExhausted
 	}
 
-	if failoverErr.ExcludePlatform != "" {
-		if s.ExcludedPlatforms == nil {
-			s.ExcludedPlatforms = make(map[string]struct{})
-		}
-		s.ExcludedPlatforms[failoverErr.ExcludePlatform] = struct{}{}
-		if failoverErr.ExcludePlatform == platform {
-			s.ExcludePlatformAccount(accountID)
-		}
-	}
 	if failoverErr.RebindStickyOnSuccess {
 		s.RebindStickyOnSuccess = true
 	}
 
 	isCompatFailure := failoverErr.Stage == service.GatewayFailureStageRequestCompatibility
-	skipSameAccountRetry := isCompatFailure || (failoverErr.ExcludePlatform != "" && failoverErr.ExcludePlatform == platform)
 
 	// 同账号重试不算切换账号，粘性会话仅在实际切换时强制缓存计费。
 	retryCount := s.SameAccountRetryCount[accountID]
-	sameAccountRetry := !skipSameAccountRetry && sameAccountRetryAllowed(failoverErr, retryCount, retryLimit)
-	stickyRetry := !skipSameAccountRetry && !sameAccountRetry && s.stickyAccountRetryAllowed(accountID, failoverErr)
+	sameAccountRetry := !isCompatFailure && sameAccountRetryAllowed(failoverErr, retryCount, retryLimit)
+	stickyRetry := !sameAccountRetry && s.stickyAccountRetryAllowed(accountID, failoverErr)
 	if needForceCacheBilling(s.hasBoundSession, failoverErr, sameAccountRetry || stickyRetry) {
 		s.ForceCacheBilling = true
 	}
@@ -489,12 +460,9 @@ func (s *FailoverState) HandleFailoverError(
 		zap.Int("switch_count", s.SwitchCount),
 		zap.Int("max_switches", s.MaxSwitches),
 	}, failoverErr)
-	if failoverErr.ExcludePlatform != "" {
-		switchFields = append(switchFields, zap.String("exclude_platform", failoverErr.ExcludePlatform))
-	}
 	logger.FromContext(ctx).Warn("gateway.failover_switch_account", switchFields...)
 
-	// Antigravity 平台换号线性递增延时（请求兼容性失败不休眠，立即切换平台）
+	// Antigravity 平台换号线性递增延时（请求兼容性失败不休眠）
 	if !isCompatFailure && platform == service.PlatformAntigravity {
 		delay := time.Duration(s.SwitchCount-1) * time.Second
 		if !sleepWithContext(ctx, delay) {
@@ -584,31 +552,12 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 		return FailoverCanceled
 	}
 	s.FailedAccountIDs = make(map[int64]struct{})
-	// 利润门否决与跨平台兼容性排除的账号不参与退避重试的解除：判定依据在同一请求内不变，
-	// 放它们回池只会被再次否决或跳过。
+	// 利润门否决的账号不参与退避重试的解除：判定依据（冻结的下游倍率）在
+	// 同一请求内不变，放它们回池只会被再次否决。
 	for id := range s.profitVetoedAccountIDs {
 		s.FailedAccountIDs[id] = struct{}{}
 	}
-	for id := range s.platformExcludedAccountIDs {
-		s.FailedAccountIDs[id] = struct{}{}
-	}
 	return FailoverContinue
-}
-
-// ExcludePlatformAccount 将属于已排除平台的账号加入 FailedAccountIDs，并在
-// HandleSelectionExhausted 重置失败列表时继续保留。
-func (s *FailoverState) ExcludePlatformAccount(accountID int64) {
-	if s == nil || accountID <= 0 {
-		return
-	}
-	if s.FailedAccountIDs == nil {
-		s.FailedAccountIDs = make(map[int64]struct{})
-	}
-	s.FailedAccountIDs[accountID] = struct{}{}
-	if s.platformExcludedAccountIDs == nil {
-		s.platformExcludedAccountIDs = make(map[int64]struct{})
-	}
-	s.platformExcludedAccountIDs[accountID] = struct{}{}
 }
 
 // SelectionExhaustedRetries 返回本次请求累计的整档重选轮数（供日志/测试使用）。

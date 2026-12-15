@@ -56,10 +56,9 @@ func TestHandleFailoverError_SlowStickyAttemptSwitchesImmediately(t *testing.T) 
 	require.Empty(t, mock.calls)
 }
 
-func TestHandleFailoverError_RequestCompatibilityExcludePlatformAndRebind(t *testing.T) {
+func TestHandleFailoverError_RequestCompatibilityExcludesOnlyFailedAccount(t *testing.T) {
 	mock := &mockTempUnscheduler{}
 	fs := newStickyTestState(11)
-	require.False(t, fs.IsPlatformExcluded(service.PlatformGemini))
 	require.False(t, fs.RebindStickyOnSuccess)
 
 	compatErr := &service.UpstreamFailoverError{
@@ -67,7 +66,6 @@ func TestHandleFailoverError_RequestCompatibilityExcludePlatformAndRebind(t *tes
 		RetryableOnSameAccount: true, // 即便标记可重试，兼容性失败也不应同号重试或封禁账号
 		Stage:                  service.GatewayFailureStageRequestCompatibility,
 		Scope:                  service.GatewayFailureScopeRequest,
-		ExcludePlatform:        service.PlatformGemini,
 		RebindStickyOnSuccess:  true,
 	}
 
@@ -82,10 +80,8 @@ func TestHandleFailoverError_RequestCompatibilityExcludePlatformAndRebind(t *tes
 	)
 	require.Less(t, time.Since(start), 200*time.Millisecond, "兼容性失败不应执行退避休眠")
 	require.Equal(t, FailoverContinue, action)
-	require.True(t, fs.IsPlatformExcluded(service.PlatformGemini))
-	require.False(t, fs.IsPlatformExcluded(service.PlatformAnthropic))
 	require.True(t, fs.RebindStickyOnSuccess)
-	require.Contains(t, fs.FailedAccountIDs, int64(11))
+	require.Equal(t, map[int64]struct{}{11: {}}, fs.FailedAccountIDs)
 	require.Equal(t, 1, fs.SwitchCount)
 	require.Zero(t, fs.stickyRetryCount)
 	require.Zero(t, fs.SameAccountRetryCount[11])
@@ -99,7 +95,6 @@ func TestHandleFailoverError_RequestCompatibilityRespectsMaxSwitches(t *testing.
 	compatErr := &service.UpstreamFailoverError{
 		StatusCode:            http.StatusBadRequest,
 		Stage:                 service.GatewayFailureStageRequestCompatibility,
-		ExcludePlatform:       service.PlatformGemini,
 		RebindStickyOnSuccess: true,
 	}
 
@@ -112,7 +107,6 @@ func TestHandleFailoverError_RequestCompatibilityRespectsMaxSwitches(t *testing.
 		compatErr,
 	)
 	require.Equal(t, FailoverExhausted, action)
-	require.True(t, fs.IsPlatformExcluded(service.PlatformGemini))
 	require.True(t, fs.RebindStickyOnSuccess)
 	require.Contains(t, fs.FailedAccountIDs, int64(11))
 	require.Empty(t, mock.calls)
@@ -138,7 +132,6 @@ func TestHandleFailoverError_SensitiveWords500SkipsStickyRetryAndKeepsPlatform(t
 	require.Equal(t, FailoverContinue, action)
 	require.Zero(t, fs.stickyRetryCount, "sensitive words 500 must skip sticky same-account retry")
 	require.Zero(t, fs.SameAccountRetryCount[19])
-	require.False(t, fs.IsPlatformExcluded(service.PlatformGemini), "must still allow sibling Gemini accounts")
 	require.True(t, fs.RebindStickyOnSuccess)
 	require.Contains(t, fs.FailedAccountIDs, int64(19))
 	require.Equal(t, 1, fs.SwitchCount)

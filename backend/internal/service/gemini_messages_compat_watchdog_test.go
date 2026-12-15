@@ -220,7 +220,6 @@ func TestGeminiForward_SensitiveWordsImmediateCompatFailover(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, failoverErr.StatusCode)
 	require.Equal(t, GatewayFailureStageRequestCompatibility, failoverErr.Stage)
 	require.True(t, failoverErr.RebindStickyOnSuccess)
-	require.Empty(t, failoverErr.ExcludePlatform, "sensitive words is upstream-account specific and must not exclude sibling Gemini accounts")
 	require.Equal(t, 1, upstream.calls, "sensitive words 500 must fail over immediately without same-account retries")
 }
 

@@ -186,14 +186,13 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 							return ""
 						}(),
 					})
-					logger.LegacyPrintf("service.gateway", "[Anthropic Passthrough] Account %d(%s) platform=%s returned missing thought_signature 400; failing over across platforms without penalizing account",
+					logger.LegacyPrintf("service.gateway", "[Anthropic Passthrough] Account %d(%s) platform=%s returned missing thought_signature 400; failing over without penalizing account",
 						account.ID, account.Name, account.Platform)
 					return nil, &UpstreamFailoverError{
 						StatusCode:            http.StatusBadRequest,
 						ResponseBody:          respBody,
 						Stage:                 GatewayFailureStageRequestCompatibility,
 						Reason:                GatewayFailureReason("missing_thought_signature"),
-						ExcludePlatform:       account.Platform,
 						RebindStickyOnSuccess: true,
 					}
 				}

@@ -11,14 +11,6 @@ import (
 
 const messagesFirstContentDeadlineKey = "gateway.messages.first_content_deadline"
 
-func (e *UpstreamFailoverError) PreferOtherPlatform() bool {
-	switch e.Reason {
-	case "stream_first_content_timeout", "gemini_stream_first_content_timeout", "stream_rate_limit":
-		return true
-	}
-	return false
-}
-
 // Use the client's timeout only to shorten waits. Keep a margin to send
 // the final error, and never attach a deadline to an established stream.
 func SetMessagesFirstContentDeadline(c *gin.Context, started time.Time) {

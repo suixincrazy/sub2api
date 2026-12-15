@@ -418,16 +418,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			account := selection.Account
 			recordAttemptedAccount(account.ID)
-			if fs.IsPlatformExcluded(account.Platform) {
-				releaseCompositePoolSelection(selection)
-				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
-				fs.ExcludePlatformAccount(account.ID)
-				reqLog.Info("gateway.skip_excluded_platform_account",
-					zap.Int64("account_id", account.ID),
-					zap.String("platform", account.Platform),
-				)
-				continue
-			}
 			if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
 				return
 			}
@@ -774,50 +764,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				zap.Bool("has_bound_session", hasBoundSession),
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
-			// 池请求把业务限制 deny 过的平台与本请求兼容性排除的平台按 deniedPlatforms 整平台 mask 后重选
+			// 池请求把业务限制 deny 过的平台按 deniedPlatforms 整平台 mask 后重选
 			//（候选池 immutable，mask 只叠加在当前请求 ctx 之上）；无 deny 时
 			// 返回原 ctx，非池请求不经此分支，选号 ctx 与原行为一致。
 			selectCtx := c.Request.Context()
 			if isPoolRequest {
-				for excludedPlatform := range fs.ExcludedPlatforms {
-					poolDenials.deny(excludedPlatform)
+				if maskedCtx, ok := compositePoolSelectionRetryContext(selectCtx, poolDenials); ok {
+					selectCtx = maskedCtx
 				}
-				maskedCtx, ok := compositePoolSelectionRetryContext(selectCtx, poolDenials)
-				if !ok {
-					if fs.LastFailoverErr != nil {
-						exhaustedPlatform := platform
-						if fs.LastFailedAccountPlatform != "" {
-							exhaustedPlatform = fs.LastFailedAccountPlatform
-						}
-						h.handleFailoverExhausted(c, fs.LastFailoverErr, exhaustedPlatform, streamStarted)
-					} else if lastPolicyFailure.denied() {
-						streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
-							h.handleStreamingAwareError(cc, status, code, message, streamStarted)
-						}
-						respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, streamAwareWrite)
-					} else {
-						h.handleFailoverExhaustedSimple(c, 502, streamStarted)
-					}
-					return
-				}
-				selectCtx = maskedCtx
 			}
-			selectNext := func(ctx context.Context) (*service.AccountSelectionResult, error) {
-				return h.gatewayService.SelectAccountWithLoadAwareness(ctx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
-			}
-			// Try a different platform after a stalled relay. This is a preference,
-			// not a policy denial: same-platform siblings remain a fallback.
-			var selection *service.AccountSelectionResult
-			if isPoolRequest && fs.LastFailoverErr != nil && fs.LastFailoverErr.PreferOtherPlatform() {
-				denied := service.CompositePoolDeniedPlatformsFromContext(selectCtx)
-				other := service.WithCompositePoolDeniedPlatforms(selectCtx, append(denied, fs.LastFailedAccountPlatform))
-				selection, err = selectNext(other)
-				if errors.Is(err, service.ErrNoAvailableAccounts) {
-					selection, err = selectNext(selectCtx)
-				}
-			} else {
-				selection, err = selectNext(selectCtx)
-			}
+			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
@@ -867,16 +823,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
-			if fs.IsPlatformExcluded(account.Platform) {
-				releaseCompositePoolSelection(selection)
-				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
-				fs.ExcludePlatformAccount(account.ID)
-				reqLog.Info("gateway.skip_excluded_platform_account",
-					zap.Int64("account_id", account.ID),
-					zap.String("platform", account.Platform),
-				)
-				continue
-			}
 			if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
 				return
 			}
