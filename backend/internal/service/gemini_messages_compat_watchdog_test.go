@@ -317,3 +317,93 @@ func TestConvertClaudeToolsToGeminiToolsWithContext_DeferLoadingAndCap512(t *tes
 		require.Equal(t, "3", rec.Header().Get("X-Sub2api-Tools-Truncated"))
 	})
 }
+
+func TestGeminiNonVertexCompat_PreservesThoughtSignatureStreamAndNonStream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("streaming emits marked signature_delta for functionCall thoughtSignature and replays it", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"let me check","thought":true}]}}]}`,
+			``,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"Bash","args":{"cmd":"ls"}},"thoughtSignature":"REAL_FC_SIG_1"},{"functionCall":{"name":"Bash","args":{"cmd":"pwd"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":8}}`,
+			``,
+		}, "\n")
+		svc, _, _ := newGeminiSingleCheckService(geminiSequenceUpstreamResponse{
+			status: http.StatusOK,
+			body:   sse,
+		})
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gemini-3-flash-preview","max_tokens":64,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"run"}]}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(reqBody))
+
+		res, err := svc.Forward(context.Background(), c, geminiSameAccountRetryTestAccount(), reqBody)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		out := rec.Body.String()
+		require.Contains(t, out, `"type":"signature_delta"`)
+		require.Contains(t, out, geminiVertexThinkingSignatureMarker+"REAL_FC_SIG_1")
+		require.Equal(t, 1, strings.Count(out, `"type":"signature_delta"`), "parallel second tool_use without signature must not emit extra signature_delta")
+	})
+
+	t.Run("streaming text then functionCall(thoughtSignature) emits synthetic empty thinking block and replays to tool_use", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"checking now"}]}}]}`,
+			``,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"Bash","args":{"cmd":"ls"}},"thoughtSignature":"REAL_FC_SIG_2"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`,
+			``,
+		}, "\n")
+		svc, _, _ := newGeminiSingleCheckService(geminiSequenceUpstreamResponse{
+			status: http.StatusOK,
+			body:   sse,
+		})
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gemini-3-flash-preview","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"run"}]}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(reqBody))
+
+		res, err := svc.Forward(context.Background(), c, geminiSameAccountRetryTestAccount(), reqBody)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		out := rec.Body.String()
+		require.Contains(t, out, `"type":"signature_delta"`)
+		require.Contains(t, out, geminiVertexThinkingSignatureMarker+"REAL_FC_SIG_2")
+
+		// Round-trip: text -> empty thinking(vertex-thought-v1:REAL_FC_SIG_2) -> tool_use must attach signature to functionCall, NOT trailing text.
+		history := []any{
+			map[string]any{"role": "user", "content": "run"},
+			map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "text", "text": "checking now"},
+					map[string]any{"type": "thinking", "thinking": "", "signature": geminiVertexThinkingSignatureMarker + "REAL_FC_SIG_2"},
+					map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"cmd": "ls"}},
+				},
+			},
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+				},
+			},
+		}
+		contents, _ := convertClaudeMessagesToGeminiContents(history, map[string]string{}, false, true)
+		require.Len(t, contents, 3)
+		asstParts := contents[1].(map[string]any)["parts"].([]any)
+		require.Len(t, asstParts, 2)
+		require.Nil(t, asstParts[0].(map[string]any)["thoughtSignature"], "trailing text must not steal tool_use signature")
+		require.Equal(t, "REAL_FC_SIG_2", asstParts[1].(map[string]any)["thoughtSignature"])
+	})
+
+	t.Run("non-streaming preserves functionCall thoughtSignature for /v1/messages", func(t *testing.T) {
+		raw := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"Bash","args":{"cmd":"ls"}},"thoughtSignature":"REAL_NONSTREAM_SIG"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3}}`)
+		var geminiResp map[string]any
+		require.NoError(t, json.Unmarshal(raw, &geminiResp))
+		claudeResp, _ := convertGeminiToClaudeMessageWithOptions(geminiResp, "gemini-3-flash-preview", raw, false, true)
+		content := claudeResp["content"].([]any)
+		require.Len(t, content, 2)
+		require.Equal(t, "thinking", content[0].(map[string]any)["type"])
+		require.Equal(t, geminiVertexThinkingSignatureMarker+"REAL_NONSTREAM_SIG", content[0].(map[string]any)["signature"])
+		require.Equal(t, "tool_use", content[1].(map[string]any)["type"])
+	})
+}

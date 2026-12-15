@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // MaxGeminiFunctionDeclarations is the maximum number of function declarations
@@ -22,6 +25,208 @@ func isMissingThoughtSignatureError(body []byte) bool {
 		return true
 	}
 	return strings.Contains(lower, "thought_signature") && strings.Contains(lower, "functioncall")
+}
+
+// stripGeminiVertexThinkingSignatureMarker removes our internal vertex-thought-v1:
+// prefix from historical thinking block signatures so Gemini-backed Anthropic relays
+// receive the raw Gemini thoughtSignature directly.
+func stripGeminiVertexThinkingSignatureMarker(body []byte) ([]byte, bool) {
+	if len(body) == 0 || !bytes.Contains(body, []byte(geminiVertexThinkingSignatureMarker)) {
+		return body, false
+	}
+	messagesRes := gjson.GetBytes(body, "messages")
+	if !messagesRes.Exists() || !messagesRes.IsArray() {
+		return body, false
+	}
+
+	var rawMessages []json.RawMessage
+	if err := json.Unmarshal([]byte(messagesRes.Raw), &rawMessages); err != nil {
+		return body, false
+	}
+
+	changed := false
+	for i, rawMsg := range rawMessages {
+		if gjson.GetBytes(rawMsg, "role").String() != "assistant" {
+			continue
+		}
+		contentRes := gjson.GetBytes(rawMsg, "content")
+		if !contentRes.Exists() || !contentRes.IsArray() {
+			continue
+		}
+		var rawBlocks []json.RawMessage
+		if err := json.Unmarshal([]byte(contentRes.Raw), &rawBlocks); err != nil {
+			continue
+		}
+		msgChanged := false
+		for j, rawBlock := range rawBlocks {
+			if gjson.GetBytes(rawBlock, "type").String() != "thinking" {
+				continue
+			}
+			sig := gjson.GetBytes(rawBlock, "signature").String()
+			if unmarked, ok := strings.CutPrefix(sig, geminiVertexThinkingSignatureMarker); ok {
+				updated, err := sjson.SetBytes(rawBlock, "signature", strings.TrimSpace(unmarked))
+				if err == nil {
+					rawBlocks[j] = updated
+					msgChanged = true
+				}
+			}
+		}
+		if msgChanged {
+			encodedBlocks, err := json.Marshal(rawBlocks)
+			if err != nil {
+				continue
+			}
+			updatedMsg, err := sjson.SetRawBytes(rawMsg, "content", encodedBlocks)
+			if err != nil {
+				continue
+			}
+			rawMessages[i] = updatedMsg
+			changed = true
+		}
+	}
+	if !changed {
+		return body, false
+	}
+	encodedMessages, err := json.Marshal(rawMessages)
+	if err != nil {
+		return body, false
+	}
+	repaired, err := sjson.SetRawBytes(body, "messages", encodedMessages)
+	if err != nil {
+		return body, false
+	}
+	return repaired, true
+}
+
+// repairClaudeUnsignedToolUseThoughtSignatures reactively repairs Claude Messages
+// history after an upstream rejects a request with missing thought_signature.
+// For any assistant message containing tool_use blocks without a preceding signed
+// thinking block, it strips any internal vertex-thought-v1: marker and injects an
+// empty thinking block carrying Gemini's skip_thought_signature_validator sentinel
+// immediately before the first unsigned tool_use block in that segment.
+func repairClaudeUnsignedToolUseThoughtSignatures(body []byte) ([]byte, int, bool) {
+	if len(body) == 0 || !bytes.Contains(body, []byte("tool_use")) {
+		return body, 0, false
+	}
+	messagesRes := gjson.GetBytes(body, "messages")
+	if !messagesRes.Exists() || !messagesRes.IsArray() {
+		return body, 0, false
+	}
+
+	var rawMessages []json.RawMessage
+	if err := json.Unmarshal([]byte(messagesRes.Raw), &rawMessages); err != nil {
+		return body, 0, false
+	}
+
+	dummyBlock := json.RawMessage(`{"type":"thinking","thinking":"","signature":"` + geminiDummyThoughtSignature + `"}`)
+	repairedCount := 0
+	changed := false
+
+	for i, rawMsg := range rawMessages {
+		if gjson.GetBytes(rawMsg, "role").String() != "assistant" {
+			continue
+		}
+		contentRes := gjson.GetBytes(rawMsg, "content")
+		if !contentRes.Exists() || !contentRes.IsArray() {
+			continue
+		}
+		var rawBlocks []json.RawMessage
+		if err := json.Unmarshal([]byte(contentRes.Raw), &rawBlocks); err != nil {
+			continue
+		}
+
+		msgChanged := false
+		hasSignedThinking := false
+		sawToolUseInSegment := false
+		outBlocks := make([]json.RawMessage, 0, len(rawBlocks)+1)
+
+		for idx, rawBlock := range rawBlocks {
+			bt := gjson.GetBytes(rawBlock, "type").String()
+			switch bt {
+			case "thinking":
+				sig := strings.TrimSpace(gjson.GetBytes(rawBlock, "signature").String())
+				if unmarked, ok := strings.CutPrefix(sig, geminiVertexThinkingSignatureMarker); ok {
+					sig = strings.TrimSpace(unmarked)
+					if updated, err := sjson.SetBytes(rawBlock, "signature", sig); err == nil {
+						rawBlock = updated
+						msgChanged = true
+					}
+				}
+				thinkingText := gjson.GetBytes(rawBlock, "thinking").String()
+				if sig == "" && strings.TrimSpace(thinkingText) == "" {
+					// If an empty unsigned thinking block precedes a tool_use in this message,
+					// fill its signature in-place rather than inserting a duplicate empty block.
+					hasFollowingToolUse := false
+					for _, nextRaw := range rawBlocks[idx+1:] {
+						nextType := gjson.GetBytes(nextRaw, "type").String()
+						if nextType == "tool_use" {
+							hasFollowingToolUse = true
+							break
+						}
+						if nextType == "thinking" {
+							break
+						}
+					}
+					if hasFollowingToolUse {
+						if updated, err := sjson.SetBytes(rawBlock, "signature", geminiDummyThoughtSignature); err == nil {
+							rawBlock = updated
+							sig = geminiDummyThoughtSignature
+							repairedCount++
+							msgChanged = true
+						}
+					}
+				}
+				if sig != "" && !(sig == geminiDummyThoughtSignature && strings.TrimSpace(thinkingText) != "") {
+					hasSignedThinking = true
+					sawToolUseInSegment = false
+				}
+				outBlocks = append(outBlocks, rawBlock)
+			case "tool_use":
+				if !hasSignedThinking {
+					outBlocks = append(outBlocks, dummyBlock)
+					hasSignedThinking = true
+					repairedCount++
+					msgChanged = true
+				}
+				sawToolUseInSegment = true
+				outBlocks = append(outBlocks, rawBlock)
+			case "text":
+				if sawToolUseInSegment && strings.TrimSpace(gjson.GetBytes(rawBlock, "text").String()) != "" {
+					hasSignedThinking = false
+					sawToolUseInSegment = false
+				}
+				outBlocks = append(outBlocks, rawBlock)
+			default:
+				outBlocks = append(outBlocks, rawBlock)
+			}
+		}
+
+		if msgChanged {
+			encodedBlocks, err := json.Marshal(outBlocks)
+			if err != nil {
+				continue
+			}
+			updatedMsg, err := sjson.SetRawBytes(rawMsg, "content", encodedBlocks)
+			if err != nil {
+				continue
+			}
+			rawMessages[i] = updatedMsg
+			changed = true
+		}
+	}
+
+	if !changed {
+		return body, 0, false
+	}
+	encodedMessages, err := json.Marshal(rawMessages)
+	if err != nil {
+		return body, 0, false
+	}
+	repaired, err := sjson.SetRawBytes(body, "messages", encodedMessages)
+	if err != nil {
+		return body, 0, false
+	}
+	return repaired, repairedCount, true
 }
 
 // isTooManyFunctionDeclarationsError reports whether an upstream error body

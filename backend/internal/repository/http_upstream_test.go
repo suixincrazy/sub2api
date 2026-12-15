@@ -669,6 +669,27 @@ func (s *HTTPUpstreamSuite) TestOpenAIProfileCustomHeaderTimeout() {
 	require.Equal(s.T(), 1800*time.Second, transport.ResponseHeaderTimeout)
 }
 
+func (s *HTTPUpstreamSuite) TestGeminiProfileUsesBoundedHeaderTimeout() {
+	s.cfg.Gateway = config.GatewayConfig{
+		ResponseHeaderTimeout: 600,
+	}
+	svc := s.newService()
+	entry, err := svc.getClientEntry("", 1, 1, service.HTTPUpstreamProfileGemini, false, false)
+	require.NoError(s.T(), err)
+	transport, ok := entry.client.Transport.(*http.Transport)
+	require.True(s.T(), ok, "expected *http.Transport")
+	require.Equal(s.T(), 120*time.Second, transport.ResponseHeaderTimeout)
+	require.Equal(s.T(), upstreamProtocolModeGemini, entry.protocolMode)
+
+	s.cfg.Gateway.GeminiResponseHeaderTimeout = 90
+	svc2 := s.newService()
+	entry2, err := svc2.getClientEntry("", 1, 1, service.HTTPUpstreamProfileGemini, false, false)
+	require.NoError(s.T(), err)
+	transport2, ok := entry2.client.Transport.(*http.Transport)
+	require.True(s.T(), ok, "expected *http.Transport")
+	require.Equal(s.T(), 90*time.Second, transport2.ResponseHeaderTimeout)
+}
+
 func (s *HTTPUpstreamSuite) TestOpenAIProfileTLSFingerprintDoesNotInheritGenericHeaderTimeout() {
 	s.cfg.Gateway = config.GatewayConfig{
 		ResponseHeaderTimeout: 600,

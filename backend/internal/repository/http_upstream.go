@@ -103,6 +103,7 @@ const (
 	upstreamProtocolModeOpenAIH2         = "openai_h2"
 	upstreamProtocolModeOpenAIH1Fallback = "openai_h1_fallback"
 	upstreamProtocolModeGrok             = "grok"
+	upstreamProtocolModeGemini           = "gemini"
 )
 
 var errUpstreamClientLimitReached = errors.New("upstream client cache limit reached")
@@ -994,6 +995,14 @@ func (s *httpUpstreamService) applyProfilePoolSettings(settings poolSettings, pr
 		if s != nil && s.cfg != nil {
 			settings.responseHeaderTimeout = time.Duration(s.cfg.Gateway.GrokResponseHeaderTimeout) * time.Second
 		}
+	case service.HTTPUpstreamProfileGemini:
+		// Gemini upstreams can stall before sending response headers, bypassing
+		// post-header firstContentTimeout. Keep the wait bounded so failover runs
+		// well before client-side timeouts; streaming after headers is unaffected.
+		settings.responseHeaderTimeout = 120 * time.Second
+		if s != nil && s.cfg != nil && s.cfg.Gateway.GeminiResponseHeaderTimeout > 0 {
+			settings.responseHeaderTimeout = time.Duration(s.cfg.Gateway.GeminiResponseHeaderTimeout) * time.Second
+		}
 	}
 	return settings
 }
@@ -1077,6 +1086,9 @@ func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamPr
 	}
 	if profile == service.HTTPUpstreamProfileGrok {
 		return upstreamProtocolModeGrok
+	}
+	if profile == service.HTTPUpstreamProfileGemini {
+		return upstreamProtocolModeGemini
 	}
 	if profile != service.HTTPUpstreamProfileOpenAI {
 		return upstreamProtocolModeDefault

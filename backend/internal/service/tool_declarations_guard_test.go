@@ -282,6 +282,84 @@ func TestFilterAndCapClaudeTools_907ToolsDeterministicallyCappedTo512(t *testing
 	require.Equal(t, kept, kept2)
 }
 
+func TestStripGeminiVertexThinkingSignatureMarker(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"model":"gemini-4-neon-cc-format","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"vertex-thought-v1:RAW_SIG_1"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"cmd":"ls"}}]}]}`)
+	stripped, changed := stripGeminiVertexThinkingSignatureMarker(body)
+	require.True(t, changed)
+	require.NotContains(t, string(stripped), geminiVertexThinkingSignatureMarker)
+	require.Contains(t, string(stripped), `"signature":"RAW_SIG_1"`)
+
+	// Idempotent on already-unmarked body
+	stripped2, changed2 := stripGeminiVertexThinkingSignatureMarker(stripped)
+	require.False(t, changed2)
+	require.Equal(t, stripped, stripped2)
+}
+
+func TestRepairClaudeUnsignedToolUseThoughtSignatures(t *testing.T) {
+	t.Parallel()
+
+	t.Run("injects empty thinking block before unsigned tool_use and preserves signed turns", func(t *testing.T) {
+		raw := []byte(`{
+			"model":"gemini-4-neon-cc-format",
+			"messages":[
+				{"role":"user","content":"run cmds"},
+				{"role":"assistant","content":[
+					{"type":"thinking","thinking":"old thought","signature":""},
+					{"type":"text","text":"running"},
+					{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"n":9007199254740993}}
+				]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]},
+				{"role":"assistant","content":[
+					{"type":"thinking","thinking":"","signature":"REAL_SIG"},
+					{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"cmd":"pwd"}}
+				]}
+			]
+		}`)
+
+		repaired, count, changed := repairClaudeUnsignedToolUseThoughtSignatures(raw)
+		require.True(t, changed)
+		require.Equal(t, 1, count)
+		require.Contains(t, string(repaired), `9007199254740993`, "large integer precision must be preserved")
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(repaired, &payload))
+		msgs := payload["messages"].([]any)
+		firstAsst := msgs[1].(map[string]any)["content"].([]any)
+		require.Len(t, firstAsst, 4)
+		injected := firstAsst[2].(map[string]any)
+		require.Equal(t, "thinking", injected["type"])
+		require.Equal(t, "", injected["thinking"])
+		require.Equal(t, geminiDummyThoughtSignature, injected["signature"])
+		require.Equal(t, "tool_use", firstAsst[3].(map[string]any)["type"])
+
+		secondAsst := msgs[3].(map[string]any)["content"].([]any)
+		require.Len(t, secondAsst, 2, "already signed assistant turn must not be modified")
+	})
+
+	t.Run("fills empty unsigned thinking block in-place before tool_use", func(t *testing.T) {
+		raw := []byte(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":""},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`)
+		repaired, count, changed := repairClaudeUnsignedToolUseThoughtSignatures(raw)
+		require.True(t, changed)
+		require.Equal(t, 1, count)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(repaired, &payload))
+		blocks := payload["messages"].([]any)[0].(map[string]any)["content"].([]any)
+		require.Len(t, blocks, 2)
+		require.Equal(t, geminiDummyThoughtSignature, blocks[0].(map[string]any)["signature"])
+	})
+
+	t.Run("no tool_use returns unchanged", func(t *testing.T) {
+		raw := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+		repaired, count, changed := repairClaudeUnsignedToolUseThoughtSignatures(raw)
+		require.False(t, changed)
+		require.Equal(t, 0, count)
+		require.Equal(t, raw, repaired)
+	})
+}
+
 func TestPruneClaudeRequestBodyTools(t *testing.T) {
 	t.Parallel()
 

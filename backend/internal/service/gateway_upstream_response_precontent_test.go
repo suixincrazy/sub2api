@@ -378,3 +378,114 @@ func TestForwardAndPassthrough_HTTP400MissingThoughtSignatureAndReactiveToolPrun
 		})
 	}
 }
+
+func TestForward_MissingThoughtSignature_ReactiveRepairOn400AndPreContentSSE(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	unsignedHistoryBody := []byte(`{
+		"model":"claude-opus-5-5",
+		"max_tokens":64,
+		"stream":true,
+		"messages":[
+			{"role":"user","content":"run ls"},
+			{"role":"assistant","content":[{"type":"thinking","thinking":"checking","signature":""},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"cmd":"ls"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}
+		]
+	}`)
+
+	t.Run("pre-content SSE missing thought_signature repairs once and succeeds on same account", func(t *testing.T) {
+		upstream := &precontentTestUpstream{
+			handler: func(attempt int, _ *http.Request, reqBody []byte) (*http.Response, error) {
+				if attempt == 1 {
+					require.NotContains(t, string(reqBody), geminiDummyThoughtSignature)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body: io.NopCloser(strings.NewReader(
+							"event: ping\ndata: {\"type\":\"ping\"}\n\n" +
+								"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream HTTP 400: Function call is missing a thought_signature in functionCall parts\"}}\n\n",
+						)),
+					}, nil
+				}
+				require.Contains(t, string(reqBody), geminiDummyThoughtSignature)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(
+						"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gemini-4-neon-cc-format\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+							"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+							"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered\"}}\n\n" +
+							"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+							"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" +
+							"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+					)),
+				}, nil
+			},
+		}
+		svc := &GatewayService{
+			cfg:              &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
+			httpUpstream:     upstream,
+			rateLimitService: &RateLimitService{},
+		}
+		account := &Account{
+			ID:          201,
+			Name:        "anyrouter-anthropic",
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://relay.example.com", "model_mapping": map[string]any{"claude-opus-5-5": "gemini-4-neon-cc-format"}},
+		}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(unsignedHistoryBody))
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef(unsignedHistoryBody), PlatformAnthropic)
+		require.NoError(t, err)
+
+		res, err := svc.Forward(context.Background(), c, account, parsed)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, 2, len(upstream.requests))
+		require.Contains(t, rec.Body.String(), `"text":"recovered"`)
+	})
+
+	t.Run("second pre-content SSE missing thought_signature falls back to ExcludePlatform failover", func(t *testing.T) {
+		upstream := &precontentTestUpstream{
+			handler: func(_ int, _ *http.Request, _ []byte) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(
+						"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream HTTP 400: Function call is missing a thought_signature in functionCall parts\"}}\n\n",
+					)),
+				}, nil
+			},
+		}
+		svc := &GatewayService{
+			cfg:              &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
+			httpUpstream:     upstream,
+			rateLimitService: &RateLimitService{},
+		}
+		account := &Account{
+			ID:          202,
+			Name:        "anyrouter-anthropic",
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://relay.example.com", "model_mapping": map[string]any{"claude-opus-5-5": "gemini-4-neon-cc-format"}},
+		}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(unsignedHistoryBody))
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef(unsignedHistoryBody), PlatformAnthropic)
+		require.NoError(t, err)
+
+		res, err := svc.Forward(context.Background(), c, account, parsed)
+		require.Nil(t, res)
+		require.Error(t, err)
+		var failoverErr *UpstreamFailoverError
+		require.True(t, errors.As(err, &failoverErr))
+		require.Equal(t, PlatformAnthropic, failoverErr.ExcludePlatform)
+		require.Equal(t, 2, len(upstream.requests))
+		require.Zero(t, rec.Body.Len())
+	})
+}

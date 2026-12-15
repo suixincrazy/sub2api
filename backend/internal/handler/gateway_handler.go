@@ -85,7 +85,7 @@ func NewGatewayHandler(
 ) *GatewayHandler {
 	pingInterval := defaultPingInterval
 	maxAccountSwitches := 10
-	maxAccountSwitchesGemini := 3
+	maxAccountSwitchesGemini := 10
 	if cfg != nil {
 		pingInterval = time.Duration(cfg.Concurrency.PingInterval) * time.Second
 		if cfg.Gateway.MaxAccountSwitches > 0 {

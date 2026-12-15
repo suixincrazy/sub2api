@@ -752,6 +752,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		requestIDHeader = idHeader
 
+		upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileGemini))
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
@@ -1073,7 +1074,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			collectedBytes, _ := json.Marshal(collected)
 			upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
 			observeGeminiImageOutputs(c, collectedBytes)
-			claudeResp, usageObj2 := convertGeminiToClaudeMessage(collected, originalModel, collectedBytes, false)
+			claudeResp, usageObj2 := convertGeminiToClaudeMessageWithOptions(collected, originalModel, collectedBytes, false, true)
 			c.JSON(http.StatusOK, claudeResp)
 			usage = usageObj2
 			if usageObj != nil && (usageObj.InputTokens > 0 || usageObj.OutputTokens > 0) {
@@ -1328,6 +1329,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		requestIDHeader = idHeader
 
+		upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileGemini))
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
@@ -2286,7 +2288,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 		return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 
-	claudeResp, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, unwrappedBody, false)
+	claudeResp, usage := convertGeminiToClaudeMessageWithOptions(geminiResp, originalModel, unwrappedBody, false, true)
 	c.JSON(http.StatusOK, claudeResp)
 
 	return usage, nil
@@ -2452,6 +2454,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	nextBlockIndex := 0
 	openBlockIndex := -1
 	openBlockType := ""
+	pendingThinkingSig := ""
 	var seenText geminiTextDelta
 	var seenThought geminiTextDelta
 	openToolIndex := -1
@@ -2460,6 +2463,29 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	var toolBoundary geminiToolCallBoundary
 	var seenToolJSON geminiTextDelta
 	var grounding geminiGroundingAccumulator
+
+	closeOpenBlock := func() {
+		if openBlockIndex < 0 {
+			return
+		}
+		if openBlockType == "thinking" && pendingThinkingSig != "" {
+			writeSSE(c.Writer, "content_block_delta", map[string]any{
+				"type":  "content_block_delta",
+				"index": openBlockIndex,
+				"delta": map[string]any{
+					"type":      "signature_delta",
+					"signature": geminiVertexThinkingSignatureMarker + pendingThinkingSig,
+				},
+			})
+			pendingThinkingSig = ""
+		}
+		writeSSE(c.Writer, "content_block_stop", map[string]any{
+			"type":  "content_block_stop",
+			"index": openBlockIndex,
+		})
+		openBlockIndex = -1
+		openBlockType = ""
+	}
 
 	var reqCtx context.Context
 	var reqCtxDone <-chan struct{}
@@ -2614,7 +2640,11 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 		parts := extractGeminiParts(geminiResp)
 		for _, part := range parts {
-			if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
+			if isGeminiThoughtPart(part) {
+				if sig := extractGeminiThoughtSignature(part); sig != "" {
+					pendingThinkingSig = sig
+				}
+				text, _ := part["text"].(string)
 				delta := seenThought.next(text)
 				if delta == "" {
 					continue
@@ -2630,12 +2660,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					toolBoundary = geminiToolCallBoundary{}
 				}
 				if openBlockType != "thinking" {
-					if openBlockIndex >= 0 {
-						writeSSE(c.Writer, "content_block_stop", map[string]any{
-							"type":  "content_block_stop",
-							"index": openBlockIndex,
-						})
-					}
+					closeOpenBlock()
 					openBlockType = "thinking"
 					openBlockIndex = nextBlockIndex
 					nextBlockIndex++
@@ -2688,11 +2713,36 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				}
 
 				if openBlockType != "text" {
-					if openBlockIndex >= 0 {
+					closeOpenBlock()
+					if pendingThinkingSig != "" {
+						sigBlockIndex := nextBlockIndex
+						nextBlockIndex++
+						if firstTokenMs == nil {
+							ms := int(time.Since(startTime).Milliseconds())
+							firstTokenMs = &ms
+						}
+						writeSSE(c.Writer, "content_block_start", map[string]any{
+							"type":  "content_block_start",
+							"index": sigBlockIndex,
+							"content_block": map[string]any{
+								"type":      "thinking",
+								"thinking":  "",
+								"signature": "",
+							},
+						})
+						writeSSE(c.Writer, "content_block_delta", map[string]any{
+							"type":  "content_block_delta",
+							"index": sigBlockIndex,
+							"delta": map[string]any{
+								"type":      "signature_delta",
+								"signature": geminiVertexThinkingSignatureMarker + pendingThinkingSig,
+							},
+						})
 						writeSSE(c.Writer, "content_block_stop", map[string]any{
 							"type":  "content_block_stop",
-							"index": openBlockIndex,
+							"index": sigBlockIndex,
 						})
+						pendingThinkingSig = ""
 					}
 					openBlockType = "text"
 					openBlockIndex = nextBlockIndex
@@ -2729,27 +2779,69 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					name = "tool"
 				}
 
-				// Close any open text block before tool_use.
-				if openBlockIndex >= 0 {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
-						"type":  "content_block_stop",
-						"index": openBlockIndex,
-					})
-					openBlockIndex = -1
-					openBlockType = ""
-				}
-
 				// If we receive streamed tool args in pieces, keep a single tool block open and emit deltas.
 				argsJSONText := geminiToolCallArgsJSON(fc["args"])
-				if openToolIndex >= 0 && toolBoundary.startsNewBlock(openToolName, seenToolJSON.seen.String(), argsJSONText, fc) {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
-						"type":  "content_block_stop",
-						"index": openToolIndex,
-					})
-					openToolIndex = -1
-					openToolName = ""
-					seenToolJSON.reset()
-					toolBoundary = geminiToolCallBoundary{}
+				fcSig := extractGeminiThoughtSignature(part)
+				startsNewTool := openToolIndex < 0 || toolBoundary.startsNewBlock(openToolName, seenToolJSON.seen.String(), argsJSONText, fc)
+
+				if startsNewTool {
+					if openToolIndex >= 0 {
+						writeSSE(c.Writer, "content_block_stop", map[string]any{
+							"type":  "content_block_stop",
+							"index": openToolIndex,
+						})
+						openToolIndex = -1
+						openToolName = ""
+						seenToolJSON.reset()
+						toolBoundary = geminiToolCallBoundary{}
+					}
+
+					effectiveSig := fcSig
+					if effectiveSig == "" && openBlockType != "thinking" && pendingThinkingSig != "" {
+						effectiveSig = pendingThinkingSig
+						pendingThinkingSig = ""
+					}
+
+					if effectiveSig != "" {
+						if openBlockType == "thinking" && openBlockIndex >= 0 {
+							pendingThinkingSig = effectiveSig
+							closeOpenBlock()
+						} else {
+							closeOpenBlock()
+							sigBlockIndex := nextBlockIndex
+							nextBlockIndex++
+							if firstTokenMs == nil {
+								ms := int(time.Since(startTime).Milliseconds())
+								firstTokenMs = &ms
+							}
+							writeSSE(c.Writer, "content_block_start", map[string]any{
+								"type":  "content_block_start",
+								"index": sigBlockIndex,
+								"content_block": map[string]any{
+									"type":      "thinking",
+									"thinking":  "",
+									"signature": "",
+								},
+							})
+							writeSSE(c.Writer, "content_block_delta", map[string]any{
+								"type":  "content_block_delta",
+								"index": sigBlockIndex,
+								"delta": map[string]any{
+									"type":      "signature_delta",
+									"signature": geminiVertexThinkingSignatureMarker + effectiveSig,
+								},
+							})
+							writeSSE(c.Writer, "content_block_stop", map[string]any{
+								"type":  "content_block_stop",
+								"index": sigBlockIndex,
+							})
+						}
+					} else {
+						closeOpenBlock()
+					}
+				} else {
+					// Close any open text/thinking block before continuing tool_use.
+					closeOpenBlock()
 				}
 
 				if openToolIndex < 0 {
@@ -2820,12 +2912,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		}
 	}
 
-	if openBlockIndex >= 0 {
-		writeSSE(c.Writer, "content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": openBlockIndex,
-		})
-	}
+	closeOpenBlock()
 	if openToolIndex >= 0 {
 		writeSSE(c.Writer, "content_block_stop", map[string]any{
 			"type":  "content_block_stop",
@@ -3389,6 +3476,10 @@ func unwrapGeminiResponse(raw []byte) ([]byte, error) {
 }
 
 func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel string, rawData []byte, includeInlineData bool) (map[string]any, *ClaudeUsage) {
+	return convertGeminiToClaudeMessageWithOptions(geminiResp, originalModel, rawData, includeInlineData, false)
+}
+
+func convertGeminiToClaudeMessageWithOptions(geminiResp map[string]any, originalModel string, rawData []byte, includeInlineData, includeThoughtSignatures bool) (map[string]any, *ClaudeUsage) {
 	usage := extractGeminiUsage(rawData)
 	if usage == nil {
 		usage = &ClaudeUsage{}
@@ -3400,13 +3491,43 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 		if cand, ok := candidates[0].(map[string]any); ok {
 			if content, ok := cand["content"].(map[string]any); ok {
 				if parts, ok := content["parts"].([]any); ok {
+					var thinkingBuf strings.Builder
+					thinkingSig := ""
+					flushThinking := func() {
+						if !includeThoughtSignatures || (thinkingBuf.Len() == 0 && thinkingSig == "") {
+							return
+						}
+						markedSig := ""
+						if thinkingSig != "" {
+							markedSig = geminiVertexThinkingSignatureMarker + thinkingSig
+						}
+						contentBlocks = append(contentBlocks, map[string]any{
+							"type":      "thinking",
+							"thinking":  thinkingBuf.String(),
+							"signature": markedSig,
+						})
+						thinkingBuf.Reset()
+						thinkingSig = ""
+					}
+
 					for _, part := range parts {
 						pm, ok := part.(map[string]any)
 						if !ok {
 							continue
 						}
-						// 思考摘要不属于正文；非流式响应不输出思考内容。
-						if text, ok := pm["text"].(string); ok && text != "" && !isGeminiThoughtPart(pm) {
+						if isGeminiThoughtPart(pm) {
+							if includeThoughtSignatures {
+								if text, ok := pm["text"].(string); ok && text != "" {
+									thinkingBuf.WriteString(text)
+								}
+								if sig := extractGeminiThoughtSignature(pm); sig != "" {
+									thinkingSig = sig
+								}
+							}
+							continue
+						}
+						if text, ok := pm["text"].(string); ok && text != "" {
+							flushThinking()
 							contentBlocks = append(contentBlocks, map[string]any{
 								"type": "text",
 								"text": text,
@@ -3416,6 +3537,7 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 							mimeType, _ := inlineData["mimeType"].(string)
 							data, _ := inlineData["data"].(string)
 							if isGeminiInlineImageMIMEType(mimeType) && isValidBase64(data) {
+								flushThinking()
 								contentBlocks = append(contentBlocks, map[string]any{
 									"type": "text",
 									"text": fmt.Sprintf("![image](data:%s;base64,%s)", mimeType, data),
@@ -3423,6 +3545,12 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 							}
 						}
 						if fc, ok := pm["functionCall"].(map[string]any); ok {
+							if includeThoughtSignatures {
+								if fcSig := extractGeminiThoughtSignature(pm); fcSig != "" {
+									thinkingSig = fcSig
+								}
+								flushThinking()
+							}
 							name, _ := fc["name"].(string)
 							if strings.TrimSpace(name) == "" {
 								name = "tool"
@@ -3437,6 +3565,7 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 							})
 						}
 					}
+					flushThinking()
 				}
 			}
 		}
@@ -4031,7 +4160,7 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 			var resultPositions []int
 			var resultIDs []string
 
-			for _, block := range content {
+			for idx, block := range content {
 				bm, ok := block.(map[string]any)
 				if !ok {
 					continue
@@ -4040,8 +4169,17 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 				if bt, _ := bm["type"].(string); bt == "thinking" || bt == "redacted_thinking" {
 					droppedThinking = true
 					if sig, ok := historyThinkingSignature(bm, markedThinkingSignatures); ok {
-						// 只带签名的空思考块是 antigravity 为它前面的文本 part 补发的签名。
-						if thinking, _ := bm["thinking"].(string); strings.TrimSpace(thinking) == "" && attachSignatureToTrailingText(parts, sig, carriedIndex) {
+						// 只带签名的空思考块：若紧随其后是无自带签名的 tool_use，则该签名属于接下来的函数调用；
+						// 否则才是 antigravity 为前面文本 part 补发的尾部签名。
+						nextIsUnsignedToolUse := false
+						if idx+1 < len(content) {
+							if nextBM, ok := content[idx+1].(map[string]any); ok {
+								nextType, _ := nextBM["type"].(string)
+								nextSig, _ := nextBM["signature"].(string)
+								nextIsUnsignedToolUse = nextType == "tool_use" && strings.TrimSpace(nextSig) == ""
+							}
+						}
+						if thinking, _ := bm["thinking"].(string); !nextIsUnsignedToolUse && strings.TrimSpace(thinking) == "" && attachSignatureToTrailingText(parts, sig, carriedIndex) {
 							continue
 						}
 						pendingSignature = sig
@@ -4282,6 +4420,19 @@ func historyThinkingSignature(block map[string]any, marked bool) (string, bool) 
 func isRealGeminiThoughtSignature(signature string) bool {
 	signature = strings.TrimSpace(signature)
 	return signature != "" && signature != geminiDummyThoughtSignature
+}
+
+// extractGeminiThoughtSignature returns a trimmed real thoughtSignature from a Gemini response part.
+func extractGeminiThoughtSignature(part map[string]any) string {
+	if part == nil {
+		return ""
+	}
+	sig, _ := part["thoughtSignature"].(string)
+	sig = strings.TrimSpace(sig)
+	if !isRealGeminiThoughtSignature(sig) {
+		return ""
+	}
+	return sig
 }
 
 // attachSignatureToTrailingText 把签名挂到 parts 末尾的文本 part 上，成功时返回 true。该 part 已有签名时，

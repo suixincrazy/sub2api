@@ -459,6 +459,13 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 	if maskedSignature429Detected(ctx, account) {
 		body = FilterThinkingBlocksForRetry(body, reqModel)
 	}
+	// 非 anthropic-strict 模型（如映射到 gemini-*-cc-format 的 Anthropic 兼容中转）：
+	// 剥离内部 vertex-thought-v1: 前缀，还原原始 Gemini thoughtSignature，仅改本地 body 不污染 parsed。
+	if !ShouldPreFilterThinkingBlocks(reqModel) {
+		if stripped, ok := stripGeminiVertexThinkingSignatureMarker(body); ok {
+			body = stripped
+		}
+	}
 
 	// 重试循环
 	var resp *http.Response
@@ -466,250 +473,393 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 	retryStart := time.Now()
 	retriedRotatedToken := false
 	retriedPrunedTools := false
+	retriedThoughtSigRepair := false
+	upstreamAcceptedCalled := false
 	prunedToolsTruncated := 0
-	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
-		// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
-		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-		upstreamReq, wireBody, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-		releaseUpstreamCtx()
-		if err != nil {
-			return nil, err
-		}
-		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
-		lastWireBody = wireBody
+	var usage *ClaudeUsage
+	var firstTokenMs *int
+	var clientDisconnect bool
 
-		// 发送请求
-		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
-		if err != nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
+	for thoughtSigPass := 0; thoughtSigPass < 2; thoughtSigPass++ {
+		resp = nil
+		for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
+			// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
+			upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
+			upstreamReq, wireBody, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+			releaseUpstreamCtx()
+			if err != nil {
+				return nil, err
 			}
-			// 传输层失败（代理/DNS/TCP/TLS，没拿到任何 HTTP 状态码）与账号本身的
-			// 可用性无关：同一分组里换个走别的代理的账号往往立刻就能成。公共处理函数
-			// 会包成 UpstreamFailoverError 并且**不写响应体**，否则 handler 的
-			// errors.As 匹配不到 failover 错误，会把这一发直接当终态返回给客户端
-			// ——即「代理被 reset 就 502，一个号都不换」。响应由 handler 在
-			// failover 耗尽后统一写出。
-			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
-				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
-			}, transportFailoverSpec{
-				Reason:       GatewayFailureReason("anthropic_forward_transport"),
-				ResponseBody: anthropicTransportFailoverBody,
-			})
-		}
+			// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
+			lastWireBody = wireBody
 
-		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
-			attempt < maxRetryAttempts && time.Since(retryStart) < maxRetryElapsed {
-			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
-				_ = resp.Body.Close()
-				token = rotatedToken
-				retriedRotatedToken = true
-				continue
+			// 发送请求
+			resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+			if err != nil {
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				// 传输层失败（代理/DNS/TCP/TLS，没拿到任何 HTTP 状态码）与账号本身的
+				// 可用性无关：同一分组里换个走别的代理的账号往往立刻就能成。公共处理函数
+				// 会包成 UpstreamFailoverError 并且**不写响应体**，否则 handler 的
+				// errors.As 匹配不到 failover 错误，会把这一发直接当终态返回给客户端
+				// ——即「代理被 reset 就 502，一个号都不换」。响应由 handler 在
+				// failover 耗尽后统一写出。
+				return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+					UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
+				}, transportFailoverSpec{
+					Reason:       GatewayFailureReason("anthropic_forward_transport"),
+					ResponseBody: anthropicTransportFailoverBody,
+				})
 			}
-		}
 
-		// 优先检测跨平台兼容性错误、工具声明上限（400）以及 thinking block 签名错误（400）
-		if resp.StatusCode == 400 {
-			respBody, readErr := s.readUpstreamErrorBody(resp)
-			if readErr == nil {
-				_ = resp.Body.Close()
-
-				// (a) 缺少 thought_signature：跨平台历史不兼容，不罚账号健康，
-				// 直接排除当前平台并允许 failover 成功后覆写粘性绑定。
-				if isMissingThoughtSignatureError(respBody) {
-					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-						ProxyID:            opsUpstreamProxyID(account),
-						ProxyName:          opsUpstreamProxyName(account),
-						Platform:           account.Platform,
-						AccountID:          account.ID,
-						AccountName:        account.Name,
-						UpstreamStatusCode: resp.StatusCode,
-						UpstreamRequestID:  resp.Header.Get("x-request-id"),
-						UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-						Kind:               "compat_thought_signature_failover",
-						Message:            sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody))),
-						Detail: func() string {
-							if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-								return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
-							}
-							return ""
-						}(),
-					})
-					logger.LegacyPrintf("service.gateway", "[Forward] Account %d(%s) platform=%s returned missing thought_signature 400; failing over across platforms without penalizing account",
-						account.ID, account.Name, account.Platform)
-					return nil, &UpstreamFailoverError{
-						StatusCode:            http.StatusBadRequest,
-						ResponseBody:          respBody,
-						Stage:                 GatewayFailureStageRequestCompatibility,
-						Reason:                GatewayFailureReason("missing_thought_signature"),
-						ExcludePlatform:       account.Platform,
-						RebindStickyOnSuccess: true,
-					}
+			if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
+				attempt < maxRetryAttempts && time.Since(retryStart) < maxRetryElapsed {
+				if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+					_ = resp.Body.Close()
+					token = rotatedToken
+					retriedRotatedToken = true
+					continue
 				}
+			}
 
-				// (b) 工具声明数超过 512：响应式过滤 defer_loading 并按确定性优先级裁剪至 512 后同号重试一次。
-				if isTooManyFunctionDeclarationsError(respBody) && !retriedPrunedTools && attempt < maxRetryAttempts {
-					if pruned, truncated, changed := pruneClaudeRequestBodyTools(body, MaxGeminiFunctionDeclarations); changed {
-						retriedPrunedTools = true
-						prunedToolsTruncated = truncated
-						body = pruned
-						slog.Warn("gateway_pruned_claude_tools_on_400",
-							"account_id", account.ID,
-							"platform", account.Platform,
-							"truncated", truncated,
-							"max_decls", MaxGeminiFunctionDeclarations,
-						)
-						continue
-					}
-				}
+			// 优先检测跨平台兼容性错误、工具声明上限（400）以及 thinking block 签名错误（400）
+			if resp.StatusCode == 400 {
+				respBody, readErr := s.readUpstreamErrorBody(resp)
+				if readErr == nil {
+					_ = resp.Body.Close()
 
-				if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
-					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-						ProxyID:            opsUpstreamProxyID(account),
-						ProxyName:          opsUpstreamProxyName(account),
-						Platform:           account.Platform,
-						AccountID:          account.ID,
-						AccountName:        account.Name,
-						UpstreamStatusCode: resp.StatusCode,
-						UpstreamRequestID:  resp.Header.Get("x-request-id"),
-						UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-						Kind:               "signature_error",
-						Message:            extractUpstreamErrorMessage(respBody),
-						Detail: func() string {
-							if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-								return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+					// (a) 缺少 thought_signature：先尝试对缺失签名的历史 tool_use 响应式补齐占位签名并同号重试一次；
+					// 若已重试过或无可修复块，则视为跨平台历史不兼容，不罚账号健康并排除当前平台。
+					if isMissingThoughtSignatureError(respBody) {
+						if !retriedThoughtSigRepair && attempt < maxRetryAttempts {
+							if repaired, repairedCount, changed := repairClaudeUnsignedToolUseThoughtSignatures(body); changed {
+								retriedThoughtSigRepair = true
+								body = repaired
+								slog.Warn("gateway_repaired_thought_signatures_on_400",
+									"account_id", account.ID,
+									"platform", account.Platform,
+									"repaired_count", repairedCount,
+								)
+								continue
 							}
-							return ""
-						}(),
-					})
-
-					looksLikeToolSignatureError := func(msg string) bool {
-						m := strings.ToLower(msg)
-						return strings.Contains(m, "tool_use") ||
-							strings.Contains(m, "tool_result") ||
-							strings.Contains(m, "functioncall") ||
-							strings.Contains(m, "function_call") ||
-							strings.Contains(m, "functionresponse") ||
-							strings.Contains(m, "function_response")
+						}
+						appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+							ProxyID:            opsUpstreamProxyID(account),
+							ProxyName:          opsUpstreamProxyName(account),
+							Platform:           account.Platform,
+							AccountID:          account.ID,
+							AccountName:        account.Name,
+							UpstreamStatusCode: resp.StatusCode,
+							UpstreamRequestID:  resp.Header.Get("x-request-id"),
+							UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+							Kind:               "compat_thought_signature_failover",
+							Message:            sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody))),
+							Detail: func() string {
+								if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+									return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+								}
+								return ""
+							}(),
+						})
+						logger.LegacyPrintf("service.gateway", "[Forward] Account %d(%s) platform=%s returned missing thought_signature 400; failing over across platforms without penalizing account",
+							account.ID, account.Name, account.Platform)
+						return nil, &UpstreamFailoverError{
+							StatusCode:            http.StatusBadRequest,
+							ResponseBody:          respBody,
+							Stage:                 GatewayFailureStageRequestCompatibility,
+							Reason:                GatewayFailureReason("missing_thought_signature"),
+							ExcludePlatform:       account.Platform,
+							RebindStickyOnSuccess: true,
+						}
 					}
 
-					// 避免在重试预算已耗尽时再发起额外请求
-					if time.Since(retryStart) >= maxRetryElapsed {
+					// (b) 工具声明数超过 512：响应式过滤 defer_loading 并按确定性优先级裁剪至 512 后同号重试一次。
+					if isTooManyFunctionDeclarationsError(respBody) && !retriedPrunedTools && attempt < maxRetryAttempts {
+						if pruned, truncated, changed := pruneClaudeRequestBodyTools(body, MaxGeminiFunctionDeclarations); changed {
+							retriedPrunedTools = true
+							prunedToolsTruncated = truncated
+							body = pruned
+							slog.Warn("gateway_pruned_claude_tools_on_400",
+								"account_id", account.ID,
+								"platform", account.Platform,
+								"truncated", truncated,
+								"max_decls", MaxGeminiFunctionDeclarations,
+							)
+							continue
+						}
+					}
+
+					if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
+						appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+							ProxyID:            opsUpstreamProxyID(account),
+							ProxyName:          opsUpstreamProxyName(account),
+							Platform:           account.Platform,
+							AccountID:          account.ID,
+							AccountName:        account.Name,
+							UpstreamStatusCode: resp.StatusCode,
+							UpstreamRequestID:  resp.Header.Get("x-request-id"),
+							UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+							Kind:               "signature_error",
+							Message:            extractUpstreamErrorMessage(respBody),
+							Detail: func() string {
+								if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+									return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+								}
+								return ""
+							}(),
+						})
+
+						looksLikeToolSignatureError := func(msg string) bool {
+							m := strings.ToLower(msg)
+							return strings.Contains(m, "tool_use") ||
+								strings.Contains(m, "tool_result") ||
+								strings.Contains(m, "functioncall") ||
+								strings.Contains(m, "function_call") ||
+								strings.Contains(m, "functionresponse") ||
+								strings.Contains(m, "function_response")
+						}
+
+						// 避免在重试预算已耗尽时再发起额外请求
+						if time.Since(retryStart) >= maxRetryElapsed {
+							resp.Body = io.NopCloser(bytes.NewReader(respBody))
+							break
+						}
+						logger.LegacyPrintf("service.gateway", "[warn] Account %d: thinking blocks have invalid signature, retrying with filtered blocks", account.ID)
+
+						// Conservative two-stage fallback:
+						// 1) Disable thinking + thinking->text (preserve content)
+						// 2) Only if upstream still errors AND error message points to tool/function signature issues:
+						//    also downgrade tool_use/tool_result blocks to text.
+
+						filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
+						retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
+						retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+						releaseRetryCtx()
+						if buildErr == nil {
+							retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+							if retryErr == nil {
+								if retryResp.StatusCode < 400 {
+									// 重试请求被上游接受后同步 ParsedRequest，保证 usage/日志看到真实请求体。
+									lastWireBody = retryWireBody
+									if err := replaceBody(retryWireBody); err != nil {
+										_ = retryResp.Body.Close()
+										return nil, err
+									}
+									logger.LegacyPrintf("service.gateway", "Account %d: thinking block retry succeeded (blocks downgraded)", account.ID)
+									resp = retryResp
+									break
+								}
+
+								retryRespBody, retryReadErr := s.readUpstreamErrorBody(retryResp)
+								_ = retryResp.Body.Close()
+								if retryReadErr == nil && retryResp.StatusCode == 400 && s.isSignatureErrorPattern(ctx, account, retryRespBody) {
+									appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+										ProxyID:            opsUpstreamProxyID(account),
+										ProxyName:          opsUpstreamProxyName(account),
+										Platform:           account.Platform,
+										AccountID:          account.ID,
+										AccountName:        account.Name,
+										UpstreamStatusCode: retryResp.StatusCode,
+										UpstreamRequestID:  retryResp.Header.Get("x-request-id"),
+										UpstreamURL:        safeUpstreamURL(retryReq.URL.String()),
+										Kind:               "signature_retry_thinking",
+										Message:            extractUpstreamErrorMessage(retryRespBody),
+										Detail: func() string {
+											if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+												return truncateString(string(retryRespBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+											}
+											return ""
+										}(),
+									})
+									msg2 := extractUpstreamErrorMessage(retryRespBody)
+									if looksLikeToolSignatureError(msg2) && time.Since(retryStart) < maxRetryElapsed {
+										logger.LegacyPrintf("service.gateway", "Account %d: signature retry still failing and looks tool-related, retrying with tool blocks downgraded", account.ID)
+										filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
+										retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, reqStream)
+										retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+										releaseRetryCtx2()
+										if buildErr2 == nil {
+											retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
+											if retryErr2 == nil {
+												if retryResp2.StatusCode < 400 {
+													// 二阶段工具块降级成功时也必须更新当前 body。
+													lastWireBody = retryWireBody2
+													if err := replaceBody(retryWireBody2); err != nil {
+														_ = retryResp2.Body.Close()
+														return nil, err
+													}
+												}
+												resp = retryResp2
+												break
+											}
+											if retryResp2 != nil && retryResp2.Body != nil {
+												_ = retryResp2.Body.Close()
+											}
+											appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+												ProxyID:            opsUpstreamProxyID(account),
+												ProxyName:          opsUpstreamProxyName(account),
+												Platform:           account.Platform,
+												AccountID:          account.ID,
+												AccountName:        account.Name,
+												UpstreamStatusCode: 0,
+												UpstreamURL:        safeUpstreamURL(retryReq2.URL.String()),
+												Kind:               "signature_retry_tools_request_error",
+												Message:            sanitizeUpstreamErrorMessage(retryErr2.Error()),
+											})
+											logger.LegacyPrintf("service.gateway", "Account %d: tool-downgrade signature retry failed: %v", account.ID, retryErr2)
+										} else {
+											logger.LegacyPrintf("service.gateway", "Account %d: tool-downgrade signature retry build failed: %v", account.ID, buildErr2)
+										}
+									}
+								}
+
+								// Fall back to the original retry response context.
+								resp = &http.Response{
+									StatusCode: retryResp.StatusCode,
+									Header:     retryResp.Header.Clone(),
+									Body:       io.NopCloser(bytes.NewReader(retryRespBody)),
+								}
+								break
+							}
+							if retryResp != nil && retryResp.Body != nil {
+								_ = retryResp.Body.Close()
+							}
+							logger.LegacyPrintf("service.gateway", "Account %d: signature error retry failed: %v", account.ID, retryErr)
+						} else {
+							logger.LegacyPrintf("service.gateway", "Account %d: signature error retry build request failed: %v", account.ID, buildErr)
+						}
+
+						// Retry failed: restore original response body and continue handling.
 						resp.Body = io.NopCloser(bytes.NewReader(respBody))
 						break
 					}
-					logger.LegacyPrintf("service.gateway", "[warn] Account %d: thinking blocks have invalid signature, retrying with filtered blocks", account.ID)
+					// 不是签名错误（或整流器已关闭），继续检查 budget 约束
+					errMsg := extractUpstreamErrorMessage(respBody)
+					if isThinkingBudgetConstraintError(errMsg) && s.settingService.IsBudgetRectifierEnabled(ctx) {
+						appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+							ProxyID:            opsUpstreamProxyID(account),
+							ProxyName:          opsUpstreamProxyName(account),
+							Platform:           account.Platform,
+							AccountID:          account.ID,
+							AccountName:        account.Name,
+							UpstreamStatusCode: resp.StatusCode,
+							UpstreamRequestID:  resp.Header.Get("x-request-id"),
+							UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+							Kind:               "budget_constraint_error",
+							Message:            errMsg,
+							Detail: func() string {
+								if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+									return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+								}
+								return ""
+							}(),
+						})
 
-					// Conservative two-stage fallback:
-					// 1) Disable thinking + thinking->text (preserve content)
-					// 2) Only if upstream still errors AND error message points to tool/function signature issues:
-					//    also downgrade tool_use/tool_result blocks to text.
+						rectifiedBody, applied := RectifyThinkingBudget(body)
+						if applied && time.Since(retryStart) < maxRetryElapsed {
+							logger.LegacyPrintf("service.gateway", "Account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
+							budgetRetryCtx, releaseBudgetRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
+							budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+							releaseBudgetRetryCtx()
+							if buildErr == nil {
+								budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+								if retryErr == nil {
+									if budgetRetryResp.StatusCode < 400 {
+										// budget 修正请求成功后，ParsedRequest 也要描述被接受的修正版。
+										lastWireBody = budgetWireBody
+										if err := replaceBody(budgetWireBody); err != nil {
+											_ = budgetRetryResp.Body.Close()
+											return nil, err
+										}
+									}
+									resp = budgetRetryResp
+									break
+								}
+								if budgetRetryResp != nil && budgetRetryResp.Body != nil {
+									_ = budgetRetryResp.Body.Close()
+								}
+								logger.LegacyPrintf("service.gateway", "Account %d: budget rectifier retry failed: %v", account.ID, retryErr)
+							} else {
+								logger.LegacyPrintf("service.gateway", "Account %d: budget rectifier retry build failed: %v", account.ID, buildErr)
+							}
+						}
+					}
 
-					filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
-					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-					retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-					releaseRetryCtx()
-					if buildErr == nil {
-						retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
-						if retryErr == nil {
-							if retryResp.StatusCode < 400 {
-								// 重试请求被上游接受后同步 ParsedRequest，保证 usage/日志看到真实请求体。
+					resp.Body = io.NopCloser(bytes.NewReader(respBody))
+				}
+			}
+
+			// 中转站把 thinking 签名错误改写成 429 "Service Unavailable"（见
+			// shouldRectifyMaskedSignature429）：在进入同号 429 重发之前先按签名错误
+			// 降级 thinking 块重发一次。降级后仍失败则交还原始 429，走原有重发/换号。
+			// 不受 maxRetryElapsed 约束：长上下文首发本身常超过 10s。
+			if resp.StatusCode == http.StatusTooManyRequests {
+				if filteredBody := FilterThinkingBlocksForRetry(body, reqModel); !bytes.Equal(filteredBody, body) {
+					respBody, readErr := s.readUpstreamErrorBody(resp)
+					if readErr == nil {
+						_ = resp.Body.Close()
+					}
+					if readErr == nil && s.shouldRectifyMaskedSignature429(ctx, account, respBody, reqModel) {
+						markMaskedSignature429(ctx, account)
+						appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+							ProxyID:            opsUpstreamProxyID(account),
+							ProxyName:          opsUpstreamProxyName(account),
+							Platform:           account.Platform,
+							AccountID:          account.ID,
+							AccountName:        account.Name,
+							UpstreamStatusCode: resp.StatusCode,
+							UpstreamRequestID:  resp.Header.Get("x-request-id"),
+							UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+							Kind:               "masked_signature_429",
+							Message:            extractUpstreamErrorMessage(respBody),
+						})
+						logger.LegacyPrintf("service.gateway", "[warn] Account %d: 429 Service Unavailable with thinking history, retrying with thinking blocks downgraded", account.ID)
+						retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
+						retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+						releaseRetryCtx()
+						if buildErr == nil {
+							retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+							if retryErr == nil && retryResp.StatusCode < 400 {
 								lastWireBody = retryWireBody
 								if err := replaceBody(retryWireBody); err != nil {
 									_ = retryResp.Body.Close()
 									return nil, err
 								}
-								logger.LegacyPrintf("service.gateway", "Account %d: thinking block retry succeeded (blocks downgraded)", account.ID)
+								logger.LegacyPrintf("service.gateway", "Account %d: masked signature 429 retry succeeded (thinking downgraded)", account.ID)
 								resp = retryResp
 								break
 							}
-
-							retryRespBody, retryReadErr := s.readUpstreamErrorBody(retryResp)
-							_ = retryResp.Body.Close()
-							if retryReadErr == nil && retryResp.StatusCode == 400 && s.isSignatureErrorPattern(ctx, account, retryRespBody) {
-								appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-									ProxyID:            opsUpstreamProxyID(account),
-									ProxyName:          opsUpstreamProxyName(account),
-									Platform:           account.Platform,
-									AccountID:          account.ID,
-									AccountName:        account.Name,
-									UpstreamStatusCode: retryResp.StatusCode,
-									UpstreamRequestID:  retryResp.Header.Get("x-request-id"),
-									UpstreamURL:        safeUpstreamURL(retryReq.URL.String()),
-									Kind:               "signature_retry_thinking",
-									Message:            extractUpstreamErrorMessage(retryRespBody),
-									Detail: func() string {
-										if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-											return truncateString(string(retryRespBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
-										}
-										return ""
-									}(),
-								})
-								msg2 := extractUpstreamErrorMessage(retryRespBody)
-								if looksLikeToolSignatureError(msg2) && time.Since(retryStart) < maxRetryElapsed {
-									logger.LegacyPrintf("service.gateway", "Account %d: signature retry still failing and looks tool-related, retrying with tool blocks downgraded", account.ID)
-									filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
-									retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, reqStream)
-									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-									releaseRetryCtx2()
-									if buildErr2 == nil {
-										retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
-										if retryErr2 == nil {
-											if retryResp2.StatusCode < 400 {
-												// 二阶段工具块降级成功时也必须更新当前 body。
-												lastWireBody = retryWireBody2
-												if err := replaceBody(retryWireBody2); err != nil {
-													_ = retryResp2.Body.Close()
-													return nil, err
-												}
-											}
-											resp = retryResp2
-											break
-										}
-										if retryResp2 != nil && retryResp2.Body != nil {
-											_ = retryResp2.Body.Close()
-										}
-										appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-											ProxyID:            opsUpstreamProxyID(account),
-											ProxyName:          opsUpstreamProxyName(account),
-											Platform:           account.Platform,
-											AccountID:          account.ID,
-											AccountName:        account.Name,
-											UpstreamStatusCode: 0,
-											UpstreamURL:        safeUpstreamURL(retryReq2.URL.String()),
-											Kind:               "signature_retry_tools_request_error",
-											Message:            sanitizeUpstreamErrorMessage(retryErr2.Error()),
-										})
-										logger.LegacyPrintf("service.gateway", "Account %d: tool-downgrade signature retry failed: %v", account.ID, retryErr2)
-									} else {
-										logger.LegacyPrintf("service.gateway", "Account %d: tool-downgrade signature retry build failed: %v", account.ID, buildErr2)
-									}
-								}
+							if retryResp != nil && retryResp.Body != nil {
+								_ = retryResp.Body.Close()
 							}
+						}
+					}
+					if readErr == nil {
+						resp.Body = io.NopCloser(bytes.NewReader(respBody))
+					}
+				}
+			}
 
-							// Fall back to the original retry response context.
-							resp = &http.Response{
-								StatusCode: retryResp.StatusCode,
-								Header:     retryResp.Header.Clone(),
-								Body:       io.NopCloser(bytes.NewReader(retryRespBody)),
-							}
-							break
-						}
-						if retryResp != nil && retryResp.Body != nil {
-							_ = retryResp.Body.Close()
-						}
-						logger.LegacyPrintf("service.gateway", "Account %d: signature error retry failed: %v", account.ID, retryErr)
-					} else {
-						logger.LegacyPrintf("service.gateway", "Account %d: signature error retry build request failed: %v", account.ID, buildErr)
+			// 检查是否需要通用重试（排除400，因为400已经在上面特殊处理过了）
+			if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+				if attempt < maxRetryAttempts {
+					elapsed := time.Since(retryStart)
+					if elapsed >= maxRetryElapsed {
+						break
 					}
 
-					// Retry failed: restore original response body and continue handling.
-					resp.Body = io.NopCloser(bytes.NewReader(respBody))
-					break
-				}
-				// 不是签名错误（或整流器已关闭），继续检查 budget 约束
-				errMsg := extractUpstreamErrorMessage(respBody)
-				if isThinkingBudgetConstraintError(errMsg) && s.settingService.IsBudgetRectifierEnabled(ctx) {
+					delay := retryBackoffDelay(attempt)
+					remaining := maxRetryElapsed - elapsed
+					if delay > remaining {
+						delay = remaining
+					}
+					if delay <= 0 {
+						break
+					}
+
+					respBody, _ := s.readUpstreamErrorBody(resp)
+					_ = resp.Body.Close()
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID:            opsUpstreamProxyID(account),
 						ProxyName:          opsUpstreamProxyName(account),
@@ -719,8 +869,8 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 						UpstreamStatusCode: resp.StatusCode,
 						UpstreamRequestID:  resp.Header.Get("x-request-id"),
 						UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-						Kind:               "budget_constraint_error",
-						Message:            errMsg,
+						Kind:               "retry",
+						Message:            extractUpstreamErrorMessage(respBody),
 						Detail: func() string {
 							if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 								return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
@@ -728,111 +878,43 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 							return ""
 						}(),
 					})
-
-					rectifiedBody, applied := RectifyThinkingBudget(body)
-					if applied && time.Since(retryStart) < maxRetryElapsed {
-						logger.LegacyPrintf("service.gateway", "Account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
-						budgetRetryCtx, releaseBudgetRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-						budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-						releaseBudgetRetryCtx()
-						if buildErr == nil {
-							budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
-							if retryErr == nil {
-								if budgetRetryResp.StatusCode < 400 {
-									// budget 修正请求成功后，ParsedRequest 也要描述被接受的修正版。
-									lastWireBody = budgetWireBody
-									if err := replaceBody(budgetWireBody); err != nil {
-										_ = budgetRetryResp.Body.Close()
-										return nil, err
-									}
-								}
-								resp = budgetRetryResp
-								break
-							}
-							if budgetRetryResp != nil && budgetRetryResp.Body != nil {
-								_ = budgetRetryResp.Body.Close()
-							}
-							logger.LegacyPrintf("service.gateway", "Account %d: budget rectifier retry failed: %v", account.ID, retryErr)
-						} else {
-							logger.LegacyPrintf("service.gateway", "Account %d: budget rectifier retry build failed: %v", account.ID, buildErr)
-						}
+					logger.LegacyPrintf("service.gateway", "Account %d: upstream error %d, retry %d/%d after %v (elapsed=%v/%v)",
+						account.ID, resp.StatusCode, attempt, maxRetryAttempts, delay, elapsed, maxRetryElapsed)
+					if err := sleepWithContext(ctx, delay); err != nil {
+						return nil, err
 					}
+					continue
 				}
-
-				resp.Body = io.NopCloser(bytes.NewReader(respBody))
+				// 最后一次尝试也失败，跳出循环处理重试耗尽
+				break
 			}
-		}
 
-		// 中转站把 thinking 签名错误改写成 429 "Service Unavailable"（见
-		// shouldRectifyMaskedSignature429）：在进入同号 429 重发之前先按签名错误
-		// 降级 thinking 块重发一次。降级后仍失败则交还原始 429，走原有重发/换号。
-		// 不受 maxRetryElapsed 约束：长上下文首发本身常超过 10s。
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if filteredBody := FilterThinkingBlocksForRetry(body, reqModel); !bytes.Equal(filteredBody, body) {
-				respBody, readErr := s.readUpstreamErrorBody(resp)
-				if readErr == nil {
-					_ = resp.Body.Close()
-				}
-				if readErr == nil && s.shouldRectifyMaskedSignature429(ctx, account, respBody, reqModel) {
-					markMaskedSignature429(ctx, account)
-					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-						ProxyID:            opsUpstreamProxyID(account),
-						ProxyName:          opsUpstreamProxyName(account),
-						Platform:           account.Platform,
-						AccountID:          account.ID,
-						AccountName:        account.Name,
-						UpstreamStatusCode: resp.StatusCode,
-						UpstreamRequestID:  resp.Header.Get("x-request-id"),
-						UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-						Kind:               "masked_signature_429",
-						Message:            extractUpstreamErrorMessage(respBody),
-					})
-					logger.LegacyPrintf("service.gateway", "[warn] Account %d: 429 Service Unavailable with thinking history, retrying with thinking blocks downgraded", account.ID)
-					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-					retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-					releaseRetryCtx()
-					if buildErr == nil {
-						retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
-						if retryErr == nil && retryResp.StatusCode < 400 {
-							lastWireBody = retryWireBody
-							if err := replaceBody(retryWireBody); err != nil {
-								_ = retryResp.Body.Close()
-								return nil, err
-							}
-							logger.LegacyPrintf("service.gateway", "Account %d: masked signature 429 retry succeeded (thinking downgraded)", account.ID)
-							resp = retryResp
-							break
-						}
-						if retryResp != nil && retryResp.Body != nil {
-							_ = retryResp.Body.Close()
-						}
-					}
-				}
-				if readErr == nil {
-					resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			// 不需要重试（成功或不可重试的错误），跳出循环
+			// DEBUG: 输出响应 headers（用于检测 rate limit 信息）
+			if account.Platform == PlatformGemini && resp.StatusCode < 400 && s.cfg != nil && s.cfg.Gateway.GeminiDebugResponseHeaders {
+				logger.LegacyPrintf("service.gateway", "[DEBUG] Gemini API Response Headers for account %d:", account.ID)
+				for k, v := range resp.Header {
+					logger.LegacyPrintf("service.gateway", "[DEBUG]   %s: %v", k, v)
 				}
 			}
+			break
 		}
-
-		// 检查是否需要通用重试（排除400，因为400已经在上面特殊处理过了）
-		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
-			if attempt < maxRetryAttempts {
-				elapsed := time.Since(retryStart)
-				if elapsed >= maxRetryElapsed {
-					break
-				}
-
-				delay := retryBackoffDelay(attempt)
-				remaining := maxRetryElapsed - elapsed
-				if delay > remaining {
-					delay = remaining
-				}
-				if delay <= 0 {
-					break
-				}
-
+		if resp == nil || resp.Body == nil {
+			return nil, errors.New("upstream request failed: empty response")
+		}
+		// 处理重试耗尽的情况
+		if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+			defer func() { _ = resp.Body.Close() }()
+			if s.shouldFailoverUpstreamError(resp.StatusCode) {
 				respBody, _ := s.readUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(respBody))
+
+				// 调试日志：打印重试耗尽后的错误响应
+				logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (retry exhausted, failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
+					account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
+
+				s.handleRetryExhaustedSideEffects(ctx, resp, account, reqModel)
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					ProxyID:            opsUpstreamProxyID(account),
 					ProxyName:          opsUpstreamProxyName(account),
@@ -841,8 +923,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 					AccountName:        account.Name,
 					UpstreamStatusCode: resp.StatusCode,
 					UpstreamRequestID:  resp.Header.Get("x-request-id"),
-					UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-					Kind:               "retry",
+					Kind:               "retry_exhausted_failover",
 					Message:            extractUpstreamErrorMessage(respBody),
 					Detail: func() string {
 						if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
@@ -851,53 +932,34 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 						return ""
 					}(),
 				})
-				logger.LegacyPrintf("service.gateway", "Account %d: upstream error %d, retry %d/%d after %v (elapsed=%v/%v)",
-					account.ID, resp.StatusCode, attempt, maxRetryAttempts, delay, elapsed, maxRetryElapsed)
-				if err := sleepWithContext(ctx, delay); err != nil {
-					return nil, err
+				return nil, &UpstreamFailoverError{
+					StatusCode:             resp.StatusCode,
+					ResponseBody:           respBody,
+					RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 				}
-				continue
 			}
-			// 最后一次尝试也失败，跳出循环处理重试耗尽
-			break
+			return s.handleRetryExhaustedError(ctx, resp, c, account, reqModel)
 		}
 
-		// 不需要重试（成功或不可重试的错误），跳出循环
-		// DEBUG: 输出响应 headers（用于检测 rate limit 信息）
-		if account.Platform == PlatformGemini && resp.StatusCode < 400 && s.cfg != nil && s.cfg.Gateway.GeminiDebugResponseHeaders {
-			logger.LegacyPrintf("service.gateway", "[DEBUG] Gemini API Response Headers for account %d:", account.ID)
-			for k, v := range resp.Header {
-				logger.LegacyPrintf("service.gateway", "[DEBUG]   %s: %v", k, v)
-			}
-		}
-		break
-	}
-	if resp == nil || resp.Body == nil {
-		return nil, errors.New("upstream request failed: empty response")
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	// 处理重试耗尽的情况
-	if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
-		if s.shouldFailoverUpstreamError(resp.StatusCode) {
+		// 处理可切换账号的错误
+		if resp.StatusCode >= 400 && s.shouldFailoverUpstreamError(resp.StatusCode) {
 			respBody, _ := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-			// 调试日志：打印重试耗尽后的错误响应
-			logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (retry exhausted, failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
+			// 调试日志：打印上游错误响应
+			logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 				account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
 
-			s.handleRetryExhaustedSideEffects(ctx, resp, account, reqModel)
+			s.handleFailoverSideEffects(ctx, resp, account, reqModel)
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),
 				Platform:           account.Platform,
 				AccountID:          account.ID,
-				AccountName:        account.Name,
 				UpstreamStatusCode: resp.StatusCode,
 				UpstreamRequestID:  resp.Header.Get("x-request-id"),
-				Kind:               "retry_exhausted_failover",
+				Kind:               "failover",
 				Message:            extractUpstreamErrorMessage(respBody),
 				Detail: func() string {
 					if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
@@ -912,136 +974,122 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
 		}
-		return s.handleRetryExhaustedError(ctx, resp, c, account, reqModel)
-	}
-
-	// 处理可切换账号的错误
-	if resp.StatusCode >= 400 && s.shouldFailoverUpstreamError(resp.StatusCode) {
-		respBody, _ := s.readUpstreamErrorBody(resp)
-		_ = resp.Body.Close()
-		resp.Body = io.NopCloser(bytes.NewReader(respBody))
-
-		// 调试日志：打印上游错误响应
-		logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
-			account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
-
-		s.handleFailoverSideEffects(ctx, resp, account, reqModel)
-		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-			ProxyID:            opsUpstreamProxyID(account),
-			ProxyName:          opsUpstreamProxyName(account),
-			Platform:           account.Platform,
-			AccountID:          account.ID,
-			UpstreamStatusCode: resp.StatusCode,
-			UpstreamRequestID:  resp.Header.Get("x-request-id"),
-			Kind:               "failover",
-			Message:            extractUpstreamErrorMessage(respBody),
-			Detail: func() string {
-				if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-					return truncateString(string(respBody), s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes)
+		if resp.StatusCode >= 400 {
+			defer func() { _ = resp.Body.Close() }()
+			// 可选：对部分 400 触发 failover（默认关闭以保持语义）
+			if resp.StatusCode == 400 && s.cfg != nil && s.cfg.Gateway.FailoverOn400 {
+				respBody, readErr := s.readUpstreamErrorBody(resp)
+				if readErr != nil {
+					// ReadAll failed, fall back to normal error handling without consuming the stream
+					return s.handleErrorResponse(ctx, resp, c, account, reqModel)
 				}
-				return ""
-			}(),
-		})
-		return nil, &UpstreamFailoverError{
-			StatusCode:             resp.StatusCode,
-			ResponseBody:           respBody,
-			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(respBody))
+
+				if s.shouldFailoverOn400(respBody) {
+					upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
+					upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
+					upstreamDetail := ""
+					if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+						maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+						if maxBytes <= 0 {
+							maxBytes = 2048
+						}
+						upstreamDetail = truncateString(string(respBody), maxBytes)
+					}
+					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+						ProxyID:            opsUpstreamProxyID(account),
+						ProxyName:          opsUpstreamProxyName(account),
+						Platform:           account.Platform,
+						AccountID:          account.ID,
+						AccountName:        account.Name,
+						UpstreamStatusCode: resp.StatusCode,
+						UpstreamRequestID:  resp.Header.Get("x-request-id"),
+						Kind:               "failover_on_400",
+						Message:            upstreamMsg,
+						Detail:             upstreamDetail,
+					})
+
+					if s.cfg.Gateway.LogUpstreamErrorBody {
+						logger.LegacyPrintf("service.gateway",
+							"Account %d: 400 error, attempting failover: %s",
+							account.ID,
+							truncateForLog(respBody, s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes),
+						)
+					} else {
+						logger.LegacyPrintf("service.gateway", "Account %d: 400 error, attempting failover", account.ID)
+					}
+					s.handleFailoverSideEffects(ctx, resp, account, reqModel)
+					return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
+				}
+			}
+			return s.handleErrorResponse(ctx, resp, c, account, reqModel)
 		}
-	}
-	if resp.StatusCode >= 400 {
-		// 可选：对部分 400 触发 failover（默认关闭以保持语义）
-		if resp.StatusCode == 400 && s.cfg != nil && s.cfg.Gateway.FailoverOn400 {
-			respBody, readErr := s.readUpstreamErrorBody(resp)
-			if readErr != nil {
-				// ReadAll failed, fall back to normal error handling without consuming the stream
-				return s.handleErrorResponse(ctx, resp, c, account, reqModel)
+
+		// 处理正常响应
+
+		if prunedToolsTruncated > 0 && c != nil {
+			c.Header("X-Sub2api-Tools-Truncated", strconv.Itoa(prunedToolsTruncated))
+		}
+
+		// 触发上游接受回调（提前释放串行锁，不等流完成；跨 thoughtSigPass 最多触发一次）
+		if parsed.OnUpstreamAccepted != nil && !upstreamAcceptedCalled {
+			upstreamAcceptedCalled = true
+			parsed.OnUpstreamAccepted()
+		}
+
+		if reqStream {
+			writerSizeBeforeStream := c.Writer.Size()
+			streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode)
+			if err != nil {
+				var sseErr *sseStreamErrorEventError
+				if errors.As(err, &sseErr) {
+					outputStarted := c.Writer.Size() != writerSizeBeforeStream
+					if !outputStarted && !retriedThoughtSigRepair && thoughtSigPass == 0 && isMissingThoughtSignatureError([]byte(sseErr.RawData)) {
+						if repaired, repairedCount, changed := repairClaudeUnsignedToolUseThoughtSignatures(body); changed {
+							_ = resp.Body.Close()
+							retriedThoughtSigRepair = true
+							body = repaired
+							retryStart = time.Now()
+							beginUpstreamResponseModelObservation(c)
+							slog.Warn("gateway_repaired_thought_signatures_on_sse_error",
+								"account_id", account.ID,
+								"platform", account.Platform,
+								"repaired_count", repairedCount,
+							)
+							continue
+						}
+					}
+					_ = resp.Body.Close()
+					return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, outputStarted)
+				}
+				_ = resp.Body.Close()
+				// 流中断（缺失 terminal 事件、读错误、数据间隔超时等）时保留已观测到的
+				// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
+				if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+					return partial, err
+				}
+				return nil, err
 			}
 			_ = resp.Body.Close()
-			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-
-			if s.shouldFailoverOn400(respBody) {
-				upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
-				upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
-				upstreamDetail := ""
-				if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-					maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
-					if maxBytes <= 0 {
-						maxBytes = 2048
-					}
-					upstreamDetail = truncateString(string(respBody), maxBytes)
-				}
-				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-					ProxyID:            opsUpstreamProxyID(account),
-					ProxyName:          opsUpstreamProxyName(account),
-					Platform:           account.Platform,
-					AccountID:          account.ID,
-					AccountName:        account.Name,
-					UpstreamStatusCode: resp.StatusCode,
-					UpstreamRequestID:  resp.Header.Get("x-request-id"),
-					Kind:               "failover_on_400",
-					Message:            upstreamMsg,
-					Detail:             upstreamDetail,
-				})
-
-				if s.cfg.Gateway.LogUpstreamErrorBody {
-					logger.LegacyPrintf("service.gateway",
-						"Account %d: 400 error, attempting failover: %s",
-						account.ID,
-						truncateForLog(respBody, s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes),
-					)
-				} else {
-					logger.LegacyPrintf("service.gateway", "Account %d: 400 error, attempting failover", account.ID)
-				}
-				s.handleFailoverSideEffects(ctx, resp, account, reqModel)
-				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
+			usage = streamResult.usage
+			firstTokenMs = streamResult.firstTokenMs
+			clientDisconnect = streamResult.clientDisconnect
+		} else {
+			usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
+			_ = resp.Body.Close()
+			if err != nil {
+				return nil, err
 			}
 		}
-		return s.handleErrorResponse(ctx, resp, c, account, reqModel)
-	}
 
-	// 处理正常响应
-
-	if retriedPrunedTools || !bytes.Equal(lastWireBody, body) {
-		// 成功后再同步最终 wire body，避免失败重试从已签名 CCH 的 body 继续派生。
-		if err := replaceBody(lastWireBody); err != nil {
-			return nil, err
-		}
-	}
-	if prunedToolsTruncated > 0 && c != nil {
-		c.Header("X-Sub2api-Tools-Truncated", strconv.Itoa(prunedToolsTruncated))
-	}
-
-	// 触发上游接受回调（提前释放串行锁，不等流完成）
-	if parsed.OnUpstreamAccepted != nil {
-		parsed.OnUpstreamAccepted()
-	}
-
-	var usage *ClaudeUsage
-	var firstTokenMs *int
-	var clientDisconnect bool
-	if reqStream {
-		writerSizeBeforeStream := c.Writer.Size()
-		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode)
-		if err != nil {
-			var sseErr *sseStreamErrorEventError
-			if errors.As(err, &sseErr) {
-				return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, c.Writer.Size() != writerSizeBeforeStream)
+		if retriedPrunedTools || retriedThoughtSigRepair || !bytes.Equal(lastWireBody, body) {
+			// 成功后再同步最终 wire body，避免失败重试从已签名 CCH 的 body 继续派生。
+			if err := replaceBody(lastWireBody); err != nil {
+				return nil, err
 			}
-			// 流中断（缺失 terminal 事件、读错误、数据间隔超时等）时保留已观测到的
-			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
-			if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
-				return partial, err
-			}
-			return nil, err
 		}
-		usage = streamResult.usage
-		firstTokenMs = streamResult.firstTokenMs
-		clientDisconnect = streamResult.clientDisconnect
-	} else {
-		usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
-		if err != nil {
-			return nil, err
-		}
+		break
 	}
 
 	return &ForwardResult{

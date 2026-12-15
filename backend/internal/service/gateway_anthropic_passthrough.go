@@ -97,7 +97,13 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var resp *http.Response
 	retryStart := time.Now()
 	retriedPrunedTools := false
+	retriedThoughtSigRepair := false
 	prunedToolsTruncated := 0
+	if !ShouldPreFilterThinkingBlocks(input.RequestModel) {
+		if stripped, ok := stripGeminiVertexThinkingSignatureMarker(input.Body); ok {
+			input.Body = stripped
+		}
+	}
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
 		upstreamReq, wireBody, err := s.buildUpstreamRequestAnthropicAPIKeyPassthrough(upstreamCtx, c, account, input.Body, token)
@@ -149,6 +155,18 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			if readErr == nil {
 				if isMissingThoughtSignatureError(respBody) {
+					if !retriedThoughtSigRepair && attempt < maxRetryAttempts {
+						if repaired, repairedCount, changed := repairClaudeUnsignedToolUseThoughtSignatures(input.Body); changed {
+							retriedThoughtSigRepair = true
+							input.Body = repaired
+							slog.Warn("gateway_passthrough_repaired_thought_signatures_on_400",
+								"account_id", account.ID,
+								"platform", account.Platform,
+								"repaired_count", repairedCount,
+							)
+							continue
+						}
+					}
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID:            opsUpstreamProxyID(account),
 						ProxyName:          opsUpstreamProxyName(account),
@@ -325,7 +343,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	if resp.StatusCode >= 400 {
 		return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
 	}
-	if retriedPrunedTools && input.Parsed != nil {
+	if (retriedPrunedTools || retriedThoughtSigRepair) && input.Parsed != nil {
 		if err := input.Parsed.ReplaceBody(input.Body); err != nil {
 			return nil, err
 		}
