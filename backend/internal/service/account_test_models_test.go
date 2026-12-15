@@ -249,6 +249,25 @@ func TestFetchOpenAIAccountModelsAPIKeyPassthroughIgnoresMapping(t *testing.T) {
 	require.Equal(t, []string{"target", "other"}, pickerModelIDs(models))
 }
 
+func TestFetchOpenAIAccountModelsFilteredPassthroughMissingFromCatalog(t *testing.T) {
+	gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		return ordinaryModelsUpstreamResponse(`{"data":[{"id":"gpt-5.3-codex-spark"}]}`), nil
+	}})
+	svc := &AccountTestService{openaiGatewayService: gateway}
+	account := newCodexModelsAPIKeyTestAccount("https://models.example/v1")
+	account.Extra = map[string]any{"openai_passthrough": true, "openai_passthrough_model_filter": true}
+	account.Credentials["model_mapping"] = map[string]any{"gpt-6.3-astra": "gpt-6.3-astra", "other-*": "*"}
+	ctx := context.Background()
+	models, err := svc.FetchOpenAIAccountModels(ctx, account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-6.3-astra"}, pickerModelIDs(models))
+	require.NotEmpty(t, models[0].DisplayName)
+	raw, err := gateway.FetchOpenAIModelsList(ctx, account)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw.Body), "gpt-6.3-astra")
+	require.Contains(t, string(raw.Body), "gpt-5.3-codex-spark")
+}
+
 func TestFetchOpenAIAccountModelsMappingChangesReuseRawCache(t *testing.T) {
 	var calls atomic.Int32
 	gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {

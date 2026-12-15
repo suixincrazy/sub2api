@@ -17,10 +17,12 @@ import (
 	_ "image/png"
 	"io"
 	"log"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -199,6 +201,13 @@ func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, accou
 	}
 	if err := json.Unmarshal(projectedBody, &payload); err != nil {
 		return nil, fmt.Errorf("decode OpenAI account models: %w", err)
+	}
+	// Some relays serve models absent from /v1/models. When filtering leaves
+	// no choices, let the admin test the configured passthrough names locally.
+	if len(payload.Data) == 0 && account != nil && account.Type == AccountTypeAPIKey && account.IsOpenAIPassthroughModelFilterEnabled() {
+		for _, id := range concreteCodexModelIDs(slices.Sorted(maps.Keys(account.GetModelMapping()))) {
+			payload.Data = append(payload.Data, openai.Model{ID: id, Object: "model"})
+		}
 	}
 	// Every entry in the picker is labelled by the same rule: the upstream display
 	// name when the catalog has one, otherwise the local catalog name for that model
