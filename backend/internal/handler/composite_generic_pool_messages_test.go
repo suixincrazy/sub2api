@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -247,6 +249,64 @@ func (h *compositePoolMessagesHarness) newRequest(t *testing.T, path, body strin
 
 func poolMessagesBody() string {
 	return `{"model":"my-model","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hello"}]}`
+}
+
+func TestCompositePoolMessagesNoContentBeforeClientTimeout(t *testing.T) {
+	h := newCompositePoolMessagesHarness(t, []*service.Account{
+		poolAnthropicAccount(14, 41011, 0), poolAnthropicAccount(8, 41011, 1),
+		poolAnthropicAccount(30, 41011, 2), poolAnthropicAccount(31, 41011, 3),
+	})
+	h.gwUpstream.respond = func(compositePoolUpstreamCall, int) *http.Response {
+		time.Sleep(3 * time.Second)
+		r, _ := io.Pipe()
+		body := struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"), r), r}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}
+	}
+	c, rec := h.newRequest(t, "/v1/messages", strings.Replace(poolMessagesBody(), "false", "true", 1), service.PlatformAnthropic, service.PlatformGemini)
+	c.Request.Header.Set("X-Stainless-Timeout", "300")
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		h.handler.Messages(c)
+		require.Equal(t, 295*time.Second, time.Since(start))
+	})
+	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+	require.GreaterOrEqual(t, len(h.gwUpstream.snapshot()), 3)
+	require.NotContains(t, rec.Body.String(), "event: ping")
+}
+
+func TestCompositePoolMessagesStallTriesOtherPlatformFirst(t *testing.T) {
+	gemini := poolAnthropicAccount(27, 41011, 2)
+	gemini.Platform = service.PlatformGemini
+	gemini.Credentials["model_mapping"] = map[string]any{"my-model": "gemini-2.5-flash"}
+	h := newCompositePoolMessagesHarness(t, []*service.Account{
+		poolAnthropicAccount(14, 41011, 0), poolAnthropicAccount(8, 41011, 1), gemini,
+	})
+	h.handler.geminiCompatService = service.NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, h.gwUpstream, nil, h.handler.cfg)
+	h.gwUpstream.respond = func(call compositePoolUpstreamCall, _ int) *http.Response {
+		r, w := io.Pipe()
+		if call.AccountID == 27 {
+			go func() {
+				defer w.Close()
+				_, _ = io.WriteString(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}]}`+"\n\n")
+				time.Sleep(310 * time.Second)
+				_, _ = io.WriteString(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4}}`+"\n\n")
+			}()
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: r}
+	}
+	c, rec := h.newRequest(t, "/v1/messages", strings.Replace(poolMessagesBody(), "false", "true", 1), service.PlatformAnthropic, service.PlatformGemini)
+	c.Request.Header.Set("X-Stainless-Timeout", "300")
+	synctest.Test(t, func(t *testing.T) { h.handler.Messages(c) })
+	calls := h.gwUpstream.snapshot()
+	require.Len(t, calls, 2, rec.Body.String())
+	require.Equal(t, int64(14), calls[0].AccountID)
+	require.Equal(t, int64(27), calls[1].AccountID)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"text":"done"`)
+	require.Equal(t, 1, strings.Count(rec.Body.String(), "event: message_stop"))
 }
 
 func poolCountTokensBody() string {

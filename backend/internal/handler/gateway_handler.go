@@ -126,6 +126,7 @@ func NewGatewayHandler(
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
+	startedAt := time.Now()
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -175,6 +176,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	body = parsedReq.Body.Bytes()
 	reqModel := parsedReq.Model
 	reqStream := parsedReq.Stream
+	if reqStream {
+		service.SetMessagesFirstContentDeadline(c, startedAt)
+	}
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	// 账号池没有单一目标平台，准入期判不出策略族：绑定分组策略，委派 OpenAI 网关链选中
@@ -798,7 +802,22 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				selectCtx = maskedCtx
 			}
-			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			selectNext := func(ctx context.Context) (*service.AccountSelectionResult, error) {
+				return h.gatewayService.SelectAccountWithLoadAwareness(ctx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			}
+			// Try a different platform after a stalled relay. This is a preference,
+			// not a policy denial: same-platform siblings remain a fallback.
+			var selection *service.AccountSelectionResult
+			if isPoolRequest && fs.LastFailoverErr != nil && fs.LastFailoverErr.PreferOtherPlatform() {
+				denied := service.CompositePoolDeniedPlatformsFromContext(selectCtx)
+				other := service.WithCompositePoolDeniedPlatforms(selectCtx, append(denied, fs.LastFailedAccountPlatform))
+				selection, err = selectNext(other)
+				if errors.Is(err, service.ErrNoAvailableAccounts) {
+					selection, err = selectNext(selectCtx)
+				}
+			} else {
+				selection, err = selectNext(selectCtx)
+			}
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))

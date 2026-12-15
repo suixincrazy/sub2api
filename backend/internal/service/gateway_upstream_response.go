@@ -935,6 +935,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	if streamInterval > 0 && streamInterval < firstContentTimeout {
 		firstContentTimeout = streamInterval
 	}
+	firstContentTimeout = messagesContentWait(c, firstContentTimeout)
 	firstContentTimer := time.NewTimer(firstContentTimeout)
 	defer func() {
 		if !firstContentTimer.Stop() {
@@ -1487,11 +1488,18 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			// 首内容前超时：中止上游读取，以 0 字节写出状态返回 504 UpstreamFailoverError 触发无感换号。
 			_ = resp.Body.Close()
 			logger.LegacyPrintf("service.gateway", "Stream first content timeout before real content: account=%d model=%s timeout=%s", account.ID, originalModel, firstContentTimeout)
+			if messagesBudgetExpired(c) {
+				return nil, messagesTimeout()
+			}
+			if s.rateLimitService != nil && ctx.Err() == nil {
+				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+			}
 			return nil, &UpstreamFailoverError{
-				StatusCode:   http.StatusGatewayTimeout,
-				Stage:        GatewayFailureStageInference,
-				Reason:       GatewayFailureReason("stream_first_content_timeout"),
-				ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"upstream stream timed out before first content"}}`),
+				StatusCode:            http.StatusGatewayTimeout,
+				Stage:                 GatewayFailureStageInference,
+				Reason:                GatewayFailureReason("stream_first_content_timeout"),
+				RebindStickyOnSuccess: true,
+				ResponseBody:          []byte(`{"type":"error","error":{"type":"api_error","message":"upstream stream timed out before first content"}}`),
 			}
 
 		case <-intervalCh:

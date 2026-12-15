@@ -175,6 +175,7 @@ func TestHandleStreamingResponse_PingOnlyStreamHitsFirstContentTimeout(t *testin
 	require.True(t, errors.As(err, &failoverErr), "expected UpstreamFailoverError, got %v", err)
 	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
 	require.Equal(t, GatewayFailureReason("stream_first_content_timeout"), failoverErr.Reason)
+	require.True(t, failoverErr.RebindStickyOnSuccess)
 	require.Contains(t, string(failoverErr.ResponseBody), "upstream stream timed out before first content")
 }
 

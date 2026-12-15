@@ -480,13 +480,18 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 	var firstTokenMs *int
 	var clientDisconnect bool
 
+	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
+	defer releaseUpstreamCtx()
 	for thoughtSigPass := 0; thoughtSigPass < 2; thoughtSigPass++ {
+		if messagesBudgetExpired(c) {
+			return nil, messagesTimeout()
+		}
+		attemptCtx, stopWatch, cancel := messagesHeaderWatch(upstreamCtx, c)
+		defer cancel()
 		resp = nil
 		for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 			// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
-			upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-			upstreamReq, wireBody, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-			releaseUpstreamCtx()
+			upstreamReq, wireBody, err := s.buildUpstreamRequest(attemptCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 			if err != nil {
 				return nil, err
 			}
@@ -498,6 +503,9 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 			if err != nil {
 				if resp != nil && resp.Body != nil {
 					_ = resp.Body.Close()
+				}
+				if messagesBudgetExpired(c) {
+					return nil, messagesTimeout()
 				}
 				// 传输层失败（代理/DNS/TCP/TLS，没拿到任何 HTTP 状态码）与账号本身的
 				// 可用性无关：同一分组里换个走别的代理的账号往往立刻就能成。公共处理函数
@@ -633,9 +641,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 						//    also downgrade tool_use/tool_result blocks to text.
 
 						filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
-						retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-						retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-						releaseRetryCtx()
+						retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(attemptCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 						if buildErr == nil {
 							retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 							if retryErr == nil {
@@ -676,9 +682,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 									if looksLikeToolSignatureError(msg2) && time.Since(retryStart) < maxRetryElapsed {
 										logger.LegacyPrintf("service.gateway", "Account %d: signature retry still failing and looks tool-related, retrying with tool blocks downgraded", account.ID)
 										filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
-										retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, reqStream)
-										retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-										releaseRetryCtx2()
+										retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(attemptCtx, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 										if buildErr2 == nil {
 											retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
 											if retryErr2 == nil {
@@ -759,9 +763,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 						rectifiedBody, applied := RectifyThinkingBudget(body)
 						if applied && time.Since(retryStart) < maxRetryElapsed {
 							logger.LegacyPrintf("service.gateway", "Account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
-							budgetRetryCtx, releaseBudgetRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-							budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-							releaseBudgetRetryCtx()
+							budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(attemptCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 							if buildErr == nil {
 								budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 								if retryErr == nil {
@@ -815,9 +817,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 							Message:            extractUpstreamErrorMessage(respBody),
 						})
 						logger.LegacyPrintf("service.gateway", "[warn] Account %d: 429 Service Unavailable with thinking history, retrying with thinking blocks downgraded", account.ID)
-						retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-						retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
-						releaseRetryCtx()
+						retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(attemptCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 						if buildErr == nil {
 							retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 							if retryErr == nil && retryResp.StatusCode < 400 {
@@ -1027,6 +1027,10 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 		}
 
 		// 处理正常响应
+		if !stopWatch() || messagesBudgetExpired(c) {
+			_ = resp.Body.Close()
+			return nil, messagesTimeout()
+		}
 
 		if prunedToolsTruncated > 0 && c != nil {
 			c.Header("X-Sub2api-Tools-Truncated", strconv.Itoa(prunedToolsTruncated))
@@ -1285,7 +1289,7 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 // UpstreamFailoverError：
 //   - 缺少 thought_signature / 工具声明超限：跨平台兼容性失败，不罚账号健康，
 //     排除当前平台并允许 failover 成功后覆写粘性绑定；
-//   - 尚未向客户端写出内容且错误类型为 overloaded_error 时按 529 处理并触发账号侧副作用；
+//   - 首内容前的流内限流和 overloaded_error 分别按 429、529 处理；
 //   - 其余按 403；同时登记运维记录。
 func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, rawData, model string, outputStarted bool) *UpstreamFailoverError {
 	body := []byte(rawData)
@@ -1364,8 +1368,19 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 	}
 
 	semanticStatus := http.StatusForbidden
-	if !outputStarted && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
-		semanticStatus = 529
+	if !outputStarted {
+		switch gjson.GetBytes(body, "error.type").String() {
+		case "overloaded_error":
+			semanticStatus = 529
+		case "rate_limit_error":
+			semanticStatus = http.StatusTooManyRequests
+		case "api_error":
+			if strings.HasPrefix(strings.TrimSpace(gjson.GetBytes(body, "error.message").String()), "Upstream HTTP 429:") {
+				semanticStatus = http.StatusTooManyRequests
+			}
+		}
+	}
+	if semanticStatus != http.StatusForbidden && s.rateLimitService != nil {
 		var header http.Header
 		if resp != nil {
 			header = resp.Header.Clone()
@@ -1397,8 +1412,13 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		truncateString(rawData, 1000),
 	)
 
-	return &UpstreamFailoverError{
+	failure := &UpstreamFailoverError{
 		StatusCode:   semanticStatus,
 		ResponseBody: body,
 	}
+	if semanticStatus == http.StatusTooManyRequests {
+		failure.Reason = "stream_rate_limit"
+		failure.RebindStickyOnSuccess = true
+	}
+	return failure
 }

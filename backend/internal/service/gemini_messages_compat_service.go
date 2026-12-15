@@ -733,10 +733,15 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	var checkedPolicy *ErrorPolicyResult
 	signatureRetryStage := 0
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
+	if messagesBudgetExpired(c) {
+		return nil, messagesTimeout()
+	}
+	attemptCtx, stopWatch, cancel := messagesHeaderWatch(ctx, c)
+	defer cancel()
 	// 签名降级重发不占用同号重试次数：每进入一个降级阶段，循环上限随之顺延一次。
 	for attempt := 1; attempt <= maxAttempts+signatureRetryStage; attempt++ {
 		checkedPolicy = nil
-		upstreamReq, idHeader, err := buildReq(ctx)
+		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
@@ -755,6 +760,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileGemini))
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
+			if messagesBudgetExpired(c) {
+				return nil, messagesTimeout()
+			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
 
@@ -1051,6 +1059,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	var firstTokenMs *int
 	clientDisconnect := false
 	streamFinished := false
+	if !stopWatch() || messagesBudgetExpired(c) {
+		return nil, messagesTimeout()
+	}
 	if req.Stream {
 		var streamRes *geminiStreamResult
 		if renderWithAntigravity {
@@ -2388,6 +2399,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		firstContentTimeout = streamInterval
 	}
 
+	firstContentTimeout = messagesContentWait(c, firstContentTimeout)
 	firstContentTimer := time.NewTimer(firstContentTimeout)
 	firstContentCh := firstContentTimer.C
 	var intervalTimer *time.Timer
@@ -2530,11 +2542,15 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			case ev, chOpen = <-readCh:
 			case <-firstContentCh:
 				_ = resp.Body.Close()
+				if messagesBudgetExpired(c) {
+					return nil, messagesTimeout()
+				}
 				return nil, &UpstreamFailoverError{
-					StatusCode:   http.StatusGatewayTimeout,
-					Stage:        GatewayFailureStageInference,
-					Reason:       GatewayFailureReason("gemini_stream_first_content_timeout"),
-					ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"upstream gemini stream timed out before first content"}}`),
+					StatusCode:            http.StatusGatewayTimeout,
+					Stage:                 GatewayFailureStageInference,
+					Reason:                GatewayFailureReason("gemini_stream_first_content_timeout"),
+					RebindStickyOnSuccess: true,
+					ResponseBody:          []byte(`{"type":"error","error":{"type":"api_error","message":"upstream gemini stream timed out before first content"}}`),
 				}
 			case <-intervalCh:
 				_ = resp.Body.Close()
