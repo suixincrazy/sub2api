@@ -50,6 +50,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Failed to adapt request tools")
 		return nil, fmt.Errorf("adapt responses client tools: %w", err)
 	}
+	if prior, ok := openAIResponsesClientToolMapping(c); ok {
+		clientToolMapping = prior
+	}
 
 	// 2. Parse Responses request
 	var responsesReq apicompat.ResponsesRequest

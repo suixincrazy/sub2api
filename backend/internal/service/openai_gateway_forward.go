@@ -189,7 +189,16 @@ func (s *OpenAIGatewayService) forwardOnce(ctx context.Context, c *gin.Context, 
 
 	nativeCNResponses := account.UsesNativeCNResponses()
 	nativeDeepSeekResponses := account.Platform == PlatformDeepseek && nativeCNResponses
-	if nativeDeepSeekResponses && account.Type == AccountTypeAPIKey && !compactPath &&
+	if !compactPath && wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 &&
+		isDeepSeekToolTarget(resolveOpenAIAccountUpstreamModelForRequest(account, gjson.GetBytes(body, "model").String(), false)) {
+		adapted, mapping, adaptErr := adaptDeepSeekCodexTools(body)
+		if adaptErr != nil {
+			writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", adaptErr.Error())
+			return nil, adaptErr
+		}
+		body = adapted
+		setOpenAIResponsesClientToolMapping(c, mapping)
+	} else if nativeDeepSeekResponses && account.Type == AccountTypeAPIKey && !compactPath &&
 		needsOpenAIResponsesClientToolAdaptation(body) {
 		adaptedBody, mapping, adaptErr := adaptOpenAIResponsesClientTools(body)
 		if adaptErr != nil {

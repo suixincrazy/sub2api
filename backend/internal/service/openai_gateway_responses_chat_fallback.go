@@ -196,6 +196,10 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		return nil, err
 	}
 	responsesResp := apicompat.ChatCompletionsResponseToResponses(ccResp, originalModel, customTools, functionTools, toolSearch, namespaceTools)
+	if mapping, ok := openAIResponsesClientToolMapping(c); ok {
+		restorer := apicompat.NewResponsesClientToolStreamRestorer(mapping)
+		restorer.Restore(apicompat.ResponsesStreamEvent{Type: "response.completed", Response: responsesResp})
+	}
 	s.cacheReasoningItemsFromOutput(responsesResp.Output)
 
 	if s.responseHeaderFilter != nil {
@@ -244,10 +248,21 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	state.ToolSearchDeclared = toolSearch
 	state.NamespaceTools = namespaceTools
 	clientDisconnected := false
+	var restorer *apicompat.ResponsesClientToolStreamRestorer
+	if mapping, ok := openAIResponsesClientToolMapping(c); ok {
+		restorer = apicompat.NewResponsesClientToolStreamRestorer(mapping)
+	}
 
 	writeEvents := func(events []apicompat.ResponsesStreamEvent) {
 		if clientDisconnected || len(events) == 0 {
 			return
+		}
+		if restorer != nil {
+			var restored []apicompat.ResponsesStreamEvent
+			for _, event := range events {
+				restored = append(restored, restorer.Restore(event)...)
+			}
+			events = restored
 		}
 		writeStreamHeaders()
 		for _, event := range events {

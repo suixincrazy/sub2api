@@ -21,6 +21,21 @@ type ResponsesClientToolMapping struct {
 // ordinary function tools. It mutates req and returns the mapping required to
 // restore the upstream response.
 func AdaptResponsesClientTools(req map[string]any) (ResponsesClientToolMapping, bool, error) {
+	return adaptResponsesClientTools(req, false)
+}
+
+// AdaptDeepSeekClientTools also lowers freeform children of Codex namespaces.
+func AdaptDeepSeekClientTools(req map[string]any, inherited ResponsesClientToolMapping, lowered []any) (ResponsesClientToolMapping, bool, error) {
+	if _, present := req["tools"]; !present {
+		if len(lowered) == 0 {
+			return AdaptResponsesClientToolsWithInheritedMapping(req, inherited)
+		}
+		req["tools"] = restoreInheritedResponsesClientToolDeclarations(lowered, inherited)
+	}
+	return adaptResponsesClientTools(req, true)
+}
+
+func adaptResponsesClientTools(req map[string]any, includeCustom bool) (ResponsesClientToolMapping, bool, error) {
 	if req == nil {
 		return ResponsesClientToolMapping{}, false, nil
 	}
@@ -68,7 +83,7 @@ func AdaptResponsesClientTools(req map[string]any) (ResponsesClientToolMapping, 
 	}
 
 	// Namespace flattening also rewrites namespace-qualified history and choice.
-	names, flattened, err := FlattenResponsesNamespaces(req)
+	names, flattened, err := flattenResponsesNamespaces(req, nil, includeCustom)
 	if err != nil {
 		return ResponsesClientToolMapping{}, false, err
 	}
@@ -627,7 +642,11 @@ func (r *ResponsesClientToolStreamRestorer) Restore(event ResponsesStreamEvent) 
 				if input != "" {
 					emit(ResponsesStreamEvent{Type: "response.custom_tool_call_input.delta", OutputIndex: call.outputIdx, ItemID: call.clientItemID, Delta: input})
 				}
-				emit(ResponsesStreamEvent{Type: "response.custom_tool_call_input.done", OutputIndex: call.outputIdx, ItemID: call.clientItemID, CallID: call.callID, Name: call.name, Input: input})
+				name := call.name
+				if child, ok := r.adapter.NamespaceTools[name]; ok {
+					name = child.Name
+				}
+				emit(ResponsesStreamEvent{Type: "response.custom_tool_call_input.done", OutputIndex: call.outputIdx, ItemID: call.clientItemID, CallID: call.callID, Name: name, Input: input})
 			}
 			return out
 		}
@@ -879,7 +898,7 @@ func (r *ResponsesClientToolStreamRestorer) restoreNamespaceEvent(event Response
 	if len(r.adapter.NamespaceTools) == 0 {
 		return event
 	}
-	if event.Item != nil && event.Item.Type == "function_call" {
+	if event.Item != nil && (event.Item.Type == "function_call" || event.Item.Type == "custom_tool_call") {
 		if name, ok := r.adapter.NamespaceTools[event.Item.Name]; ok {
 			event.Item.Name, event.Item.Namespace = name.Name, name.Namespace
 		}
@@ -910,7 +929,7 @@ func restoreResponsesOutputClientTools(outputs []ResponsesOutput, adapter *Respo
 			output.Name = ""
 			output.Namespace = ""
 		}
-		if name, ok := adapter.NamespaceTools[output.Name]; ok && output.Type == "function_call" {
+		if name, ok := adapter.NamespaceTools[output.Name]; ok && (output.Type == "function_call" || output.Type == "custom_tool_call") {
 			output.Name, output.Namespace = name.Name, name.Namespace
 		}
 	}

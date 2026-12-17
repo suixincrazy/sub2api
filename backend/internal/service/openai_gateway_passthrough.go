@@ -34,6 +34,47 @@ func hasOpenAIResponsesClientToolMapping(mapping apicompat.ResponsesClientToolMa
 	return hasResponsesClientToolMapping(mapping)
 }
 
+func isDeepSeekToolTarget(model string) bool {
+	model = strings.TrimSpace(model)
+	model = model[strings.LastIndexByte(model, '/')+1:]
+	return isDeepSeekModel(model) || strings.EqualFold(model, "deepseek")
+}
+
+// Codex Desktop sends its executable tools in input[].additional_tools.
+// DeepSeek relays expect top-level functions, including for namespaced freeform tools.
+func adaptDeepSeekCodexTools(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
+	return adaptDeepSeekCodexToolsWithHistory(body, apicompat.ResponsesClientToolMapping{}, nil)
+}
+
+func adaptDeepSeekCodexToolsWithHistory(body []byte, inherited apicompat.ResponsesClientToolMapping, tools []any) ([]byte, apicompat.ResponsesClientToolMapping, error) {
+	var empty apicompat.ResponsesClientToolMapping
+	if !hasResponsesClientToolMapping(inherited) && !bytes.Contains(body, []byte("additional_tools")) && !bytes.Contains(body, []byte("namespace")) &&
+		!needsOpenAIResponsesClientToolAdaptation(body) {
+		return body, empty, nil
+	}
+	var req map[string]any
+	if err := decodeOpenAIJSONUseNumber(body, &req); err != nil {
+		return body, empty, err
+	}
+	lifted, err := liftResponsesAdditionalTools(req)
+	if err != nil {
+		return body, empty, err
+	}
+	if lifted {
+		tools, _ := req["tools"].([]any)
+		req["tools"], err = mergeOpenAIResponsesLiteAdditionalTools(nil, tools)
+		if err != nil {
+			return body, empty, err
+		}
+	}
+	mapping, changed, err := apicompat.AdaptDeepSeekClientTools(req, inherited, tools)
+	if err != nil || (!lifted && !changed) {
+		return body, mapping, err
+	}
+	encoded, err := marshalOpenAIUpstreamJSON(req)
+	return encoded, mapping, err
+}
+
 func adaptOpenAIResponsesClientTools(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
 	if !needsOpenAIResponsesClientToolAdaptation(body) {
 		return body, apicompat.ResponsesClientToolMapping{}, nil

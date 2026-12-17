@@ -538,12 +538,16 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnOnce(
 		}
 		inheritedState, _ := openAIWSHTTPBridgeToolStateFromContext(c)
 		inheritedLoweredTools := decodeOpenAIWSHTTPBridgeLoweredTools(inheritedState.LoweredTools)
-		body, clientToolMapping, err = adaptResponsesClientToolsForFunctionUpstreamWithMapping(
-			body,
-			openAIWSHTTPBridgeToolUpstreamName(account),
-			inheritedState.ClientMapping,
-			inheritedLoweredTools,
-		)
+		if isDeepSeekToolTarget(gjson.GetBytes(body, "model").String()) {
+			body, clientToolMapping, err = adaptDeepSeekCodexToolsWithHistory(body, inheritedState.ClientMapping, inheritedLoweredTools)
+		} else {
+			body, clientToolMapping, err = adaptResponsesClientToolsForFunctionUpstreamWithMapping(
+				body,
+				openAIWSHTTPBridgeToolUpstreamName(account),
+				inheritedState.ClientMapping,
+				inheritedLoweredTools,
+			)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("adapt %s client tools: %w", openAIWSHTTPBridgeToolUpstreamName(account), err)
 		}

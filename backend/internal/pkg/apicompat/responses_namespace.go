@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -21,6 +22,10 @@ func FlattenResponsesNamespaces(req map[string]any) (map[string]ResponsesNamespa
 // FlattenResponsesNamespacesExcept is FlattenResponsesNamespaces with a set of
 // service-owned namespace names that must remain native in the request.
 func FlattenResponsesNamespacesExcept(req map[string]any, preserved map[string]bool) (map[string]ResponsesNamespaceName, bool, error) {
+	return flattenResponsesNamespaces(req, preserved, false)
+}
+
+func flattenResponsesNamespaces(req map[string]any, preserved map[string]bool, includeCustom bool) (map[string]ResponsesNamespaceName, bool, error) {
 	if req == nil {
 		return nil, false, nil
 	}
@@ -43,6 +48,14 @@ func FlattenResponsesNamespacesExcept(req map[string]any, preserved map[string]b
 	}
 
 	names := make(map[string]ResponsesNamespaceName)
+	var children map[string]map[string]any
+	if includeCustom {
+		children = make(map[string]map[string]any)
+	}
+	eligible := func(child map[string]any) bool {
+		kind := strings.TrimSpace(stringValue(child["type"]))
+		return kind == "function" || (includeCustom && kind == "custom")
+	}
 	for _, raw := range tools {
 		tool, ok := raw.(map[string]any)
 		if !ok || strings.TrimSpace(stringValue(tool["type"])) != "namespace" {
@@ -54,7 +67,7 @@ func FlattenResponsesNamespacesExcept(req map[string]any, preserved map[string]b
 		}
 		for _, rawChild := range namespaceChildren(tool) {
 			child, ok := rawChild.(map[string]any)
-			if !ok || strings.TrimSpace(stringValue(child["type"])) != "function" {
+			if !ok || !eligible(child) {
 				continue
 			}
 			name := strings.TrimSpace(stringValue(child["name"]))
@@ -68,6 +81,12 @@ func FlattenResponsesNamespacesExcept(req map[string]any, preserved map[string]b
 			}
 			if prev, exists := names[flat]; exists && prev != entry {
 				return nil, false, fmt.Errorf("namespace tools %q/%q and %q/%q both flatten to %q; this upstream cannot disambiguate them, rename one of the tools", prev.Namespace, prev.Name, namespace, name, flat)
+			}
+			if includeCustom {
+				if prev := children[flat]; prev != nil && !reflect.DeepEqual(prev, child) {
+					return nil, false, fmt.Errorf("conflicting definitions for namespace tool %q/%q", namespace, name)
+				}
+				children[flat] = child
 			}
 			names[flat] = entry
 		}
@@ -91,7 +110,7 @@ func FlattenResponsesNamespacesExcept(req map[string]any, preserved map[string]b
 		}
 		for _, rawChild := range namespaceChildren(tool) {
 			child, ok := rawChild.(map[string]any)
-			if !ok || strings.TrimSpace(stringValue(child["type"])) != "function" {
+			if !ok || !eligible(child) {
 				continue
 			}
 			name := strings.TrimSpace(stringValue(child["name"]))
@@ -159,7 +178,7 @@ func rewriteNamespaceQualifiedCalls(value any, names map[string]ResponsesNamespa
 			rewriteNamespaceQualifiedCalls(item, names)
 		}
 	case map[string]any:
-		if strings.TrimSpace(stringValue(typed["type"])) == "function_call" {
+		if typ := strings.TrimSpace(stringValue(typed["type"])); typ == "function_call" || typ == "custom_tool_call" {
 			rewriteNamespaceQualifiedCall(typed, names)
 		}
 		for _, child := range typed {
@@ -192,7 +211,7 @@ func restoreResponsesNamespaceValue(value any, names map[string]ResponsesNamespa
 			changed = restoreResponsesNamespaceValue(item, names) || changed
 		}
 	case map[string]any:
-		if strings.TrimSpace(stringValue(typed["type"])) == "function_call" {
+		if typ := strings.TrimSpace(stringValue(typed["type"])); typ == "function_call" || typ == "custom_tool_call" {
 			if entry, ok := names[strings.TrimSpace(stringValue(typed["name"]))]; ok {
 				typed["name"] = entry.Name
 				typed["namespace"] = entry.Namespace
