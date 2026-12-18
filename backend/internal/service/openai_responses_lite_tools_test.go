@@ -269,6 +269,55 @@ func TestNormalizeOpenAIResponsesLiteTools_ParallelToolCallsIsIdempotent(t *test
 	require.Equal(t, false, reqBody["parallel_tool_calls"])
 }
 
+func TestNormalizeOpenAIResponsesLiteTools_AllowsUpdatedRepeatedAdditionalTools(t *testing.T) {
+	reqBody := map[string]any{
+		"reasoning": map[string]any{"context": "all_turns"},
+		"tools": []any{
+			map[string]any{
+				"type": "namespace",
+				"name": "collaboration",
+				"tools": []any{
+					map[string]any{"type": "function", "name": "spawn_agent"},
+				},
+			},
+		},
+		"input": []any{
+			map[string]any{
+				"type": "additional_tools",
+				"role": "developer",
+				"tools": []any{
+					map[string]any{
+						"type": "namespace",
+						"name": "mcp__cua_repl",
+						"tools": []any{
+							map[string]any{"type": "function", "name": "js", "description": "v1"},
+							map[string]any{"type": "function", "name": "js_reset"},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"type": "additional_tools",
+				"role": "developer",
+				"tools": []any{
+					map[string]any{
+						"type": "namespace",
+						"name": "mcp__cua_repl",
+						"tools": []any{
+							map[string]any{"type": "function", "name": "js", "description": "v2"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	changed, err := normalizeOpenAIResponsesLiteTools(reqBody)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotContains(t, reqBody, "tools")
+}
+
 func TestNormalizeOpenAIResponsesLiteTools_EnsuresReasoningContext(t *testing.T) {
 	tests := []struct {
 		name      string

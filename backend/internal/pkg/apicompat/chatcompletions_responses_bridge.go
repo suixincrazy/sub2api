@@ -142,6 +142,7 @@ func EffectiveResponsesTools(req *ResponsesRequest) ([]ResponsesTool, error) {
 		}
 		tools = append(tools, item.Tools...)
 	}
+	tools = dedupeResponsesToolsLastWins(tools)
 
 	// A completed client tool search can introduce tools for the remainder of
 	// the turn. Promote them before lowering to ChatCompletions, using the same
@@ -173,6 +174,30 @@ func EffectiveResponsesTools(req *ResponsesRequest) ([]ResponsesTool, error) {
 		tools = append(tools, discovered...)
 	}
 	return tools, nil
+}
+
+func dedupeResponsesToolsLastWins(tools []ResponsesTool) []ResponsesTool {
+	if len(tools) <= 1 {
+		return tools
+	}
+	deduped := make([]ResponsesTool, 0, len(tools))
+	indexByIdentity := make(map[string]int, len(tools))
+	for _, tool := range tools {
+		typ := strings.TrimSpace(tool.Type)
+		name := strings.TrimSpace(tool.Name)
+		if typ == "" || name == "" {
+			deduped = append(deduped, tool)
+			continue
+		}
+		key := typ + "\x00" + name
+		if idx, exists := indexByIdentity[key]; exists {
+			deduped[idx] = tool
+			continue
+		}
+		indexByIdentity[key] = len(deduped)
+		deduped = append(deduped, tool)
+	}
+	return deduped
 }
 
 // CustomToolNames 收集 Responses 请求中 custom/freeform 工具的名字。chat 桥回程时

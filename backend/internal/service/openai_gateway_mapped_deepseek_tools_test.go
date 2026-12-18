@@ -89,3 +89,111 @@ data: {"type":"response.completed","response":{"id":"resp_t","model":"deepseek-v
 		require.True(t, done && terminal)
 	}
 }
+
+func TestMappedDeepSeekCodexTools_LaterAdditionalToolsSupersedesUpdatedNamespace(t *testing.T) {
+	const input = `{"model":"gpt-6.2-sol","stream":true,"store":false,"tools":[],
+		"input":[
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"functions","tools":[
+					{"type":"custom","name":"exec","format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}}
+				]},
+				{"type":"namespace","name":"mcp__cua_repl","description":"UI automation","tools":[
+					{"type":"function","name":"js","description":"v1","parameters":{"type":"object","properties":{"code":{"type":"string"}}}},
+					{"type":"function","name":"js_reset","description":"reset","parameters":{"type":"object","properties":{}}}
+				]}
+			]},
+			{"type":"message","role":"user","content":"first turn"},
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"mcp__cua_repl","description":"UI automation","tools":[
+					{"type":"function","name":"js","description":"v2","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}
+				]}
+			]},
+			{"type":"message","role":"user","content":"second turn"}
+		]}`
+	const events = `data: {"type":"response.created","response":{"id":"resp_t","model":"deepseek-v4.1-flash","output":[]}}
+
+data: {"type":"response.completed","response":{"id":"resp_t","model":"deepseek-v4.1-flash","status":"completed","usage":{"input_tokens":4,"output_tokens":5}}}
+
+`
+	account := openaiMappedDeepSeekResponsesImageAccount()
+	account.Credentials["model_mapping"] = map[string]any{"gpt-6.2-sol": "deepseek-v4.1-flash"}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(input))
+	c.Request.Header.Set(responsesLiteHeader, "true")
+	up := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(events))}}
+	svc := &OpenAIGatewayService{cfg: deepSeekChatFallbackTestConfig(), httpUpstream: up}
+
+	_, err := svc.Forward(context.Background(), c, account, []byte(input))
+	require.NoError(t, err)
+	require.Equal(t, 200, rec.Code)
+	require.Equal(t, int64(2), gjson.GetBytes(up.lastBody, "tools.#").Int())
+	require.Equal(t, "functions__exec", gjson.GetBytes(up.lastBody, "tools.0.name").String())
+	require.Equal(t, "mcp__cua_repl__js", gjson.GetBytes(up.lastBody, "tools.1.name").String())
+	require.Equal(t, "v2", gjson.GetBytes(up.lastBody, "tools.1.description").String())
+	require.False(t, gjson.GetBytes(up.lastBody, `tools.#(name=="mcp__cua_repl__js_reset")`).Exists())
+}
+
+func TestMappedDeepSeekCodexTools_SupersededNamespaceChildHistoryStillFlattened(t *testing.T) {
+	const input = `{"model":"gpt-6.2-sol","stream":true,"store":false,"tools":[],
+		"input":[
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"mcp__cua_repl","tools":[
+					{"type":"function","name":"js","description":"v1","parameters":{"type":"object"}},
+					{"type":"function","name":"js_reset","description":"reset","parameters":{"type":"object"}}
+				]}
+			]},
+			{"type":"function_call","id":"fc_1","namespace":"mcp__cua_repl","name":"js_reset","call_id":"call_reset","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_reset","output":"ok"},
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"mcp__cua_repl","tools":[
+					{"type":"function","name":"js","description":"v2","parameters":{"type":"object"}}
+				]}
+			]},
+			{"type":"message","role":"user","content":"continue"}
+		]}`
+	adapted, _, err := adaptDeepSeekCodexTools([]byte(input))
+	require.NoError(t, err)
+	require.Equal(t, int64(1), gjson.GetBytes(adapted, "tools.#").Int())
+	require.Equal(t, "mcp__cua_repl__js", gjson.GetBytes(adapted, "tools.0.name").String())
+	require.Equal(t, "mcp__cua_repl__js_reset", gjson.GetBytes(adapted, "input.0.name").String())
+	require.False(t, gjson.GetBytes(adapted, "input.0.namespace").Exists())
+}
+
+func TestMappedDeepSeekCodexTools_WSContinuationWithAdditionalToolsPreservesInheritedTools(t *testing.T) {
+	firstTurn := []byte(`{"model":"gpt-6.2-sol","stream":true,"store":false,"tools":[],
+		"input":[
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"functions","tools":[
+					{"type":"custom","name":"exec","format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}}
+				]},
+				{"type":"namespace","name":"mcp__cua_repl","tools":[
+					{"type":"function","name":"js","description":"v1","parameters":{"type":"object"}}
+				]}
+			]},
+			{"type":"message","role":"user","content":"turn 1"}
+		]}`)
+	adapted1, mapping1, err := adaptDeepSeekCodexTools(firstTurn)
+	require.NoError(t, err)
+	var req1 map[string]any
+	require.NoError(t, decodeOpenAIJSONUseNumber(adapted1, &req1))
+	inheritedTools, _ := req1["tools"].([]any)
+
+	secondTurn := []byte(`{"model":"gpt-6.2-sol","stream":true,"store":false,
+		"input":[
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"mcp__cua_repl","tools":[
+					{"type":"function","name":"js","description":"v2","parameters":{"type":"object"}}
+				]}
+			]},
+			{"type":"message","role":"user","content":"turn 2"}
+		]}`)
+	adapted2, mapping2, err := adaptDeepSeekCodexToolsWithHistory(secondTurn, mapping1, inheritedTools)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), gjson.GetBytes(adapted2, "tools.#").Int())
+	require.Equal(t, "functions__exec", gjson.GetBytes(adapted2, "tools.0.name").String())
+	require.Equal(t, "mcp__cua_repl__js", gjson.GetBytes(adapted2, "tools.1.name").String())
+	require.Equal(t, "v2", gjson.GetBytes(adapted2, "tools.1.description").String())
+	require.True(t, mapping2.CustomTools["functions__exec"])
+}
+

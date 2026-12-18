@@ -325,7 +325,7 @@ func liftResponsesAdditionalTools(requestBody map[string]any) (bool, error) {
 	if !changed {
 		return false, nil
 	}
-	requestBody["tools"] = tools
+	requestBody["tools"] = dedupeDeepSeekCodexLiftedTools(tools)
 	requestBody["input"] = kept
 	return true, nil
 }

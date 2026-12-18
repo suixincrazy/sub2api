@@ -198,12 +198,20 @@ func responsesDirectToolDiscovery(tool map[string]any, typ string) (map[string]a
 	return copy, responsesDiscoveredToolIdentity{typ: typ, name: name, encoded: string(encoded)}, true
 }
 
+// RestoreInheritedResponsesClientToolDeclarations reverses only the declaration
+// identities recorded by ResponsesClientToolMapping, grouping children of the
+// same namespace into a single namespace object.
+func RestoreInheritedResponsesClientToolDeclarations(lowered []any, mapping ResponsesClientToolMapping) []any {
+	return restoreInheritedResponsesClientToolDeclarations(lowered, mapping)
+}
+
 // restoreInheritedResponsesClientToolDeclarations reverses only the declaration
 // identities recorded by ResponsesClientToolMapping. It is used when a WS
 // continuation omits tools but the HTTP function upstream still needs the
 // effective session declarations on every request.
 func restoreInheritedResponsesClientToolDeclarations(lowered []any, mapping ResponsesClientToolMapping) []any {
 	restored := make([]any, 0, len(lowered))
+	nsIndex := make(map[string]int)
 	for _, raw := range lowered {
 		tool, ok := raw.(map[string]any)
 		if !ok {
@@ -226,9 +234,15 @@ func restoreInheritedResponsesClientToolDeclarations(lowered []any, mapping Resp
 				child["type"] = "custom"
 			}
 			child["name"] = identity.Name
-			restored = append(restored, map[string]any{
-				"type": "namespace", "name": identity.Namespace, "tools": []any{child},
-			})
+			if idx, exists := nsIndex[identity.Namespace]; exists {
+				nsObj := restored[idx].(map[string]any)
+				nsObj["tools"] = append(nsObj["tools"].([]any), child)
+			} else {
+				nsIndex[identity.Namespace] = len(restored)
+				restored = append(restored, map[string]any{
+					"type": "namespace", "name": identity.Namespace, "tools": []any{child},
+				})
+			}
 		default:
 			restored = append(restored, copyClientTool(tool))
 		}

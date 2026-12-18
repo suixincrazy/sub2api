@@ -196,9 +196,9 @@ func mergeOpenAIResponsesLiteAdditionalTools(existing []any, moved []any) ([]any
 	seen := make(map[string]any, len(existing)+len(moved))
 	for _, rawTool := range existing {
 		if identity := openAIResponsesLiteToolIdentity(rawTool); identity != "" {
-			if previous, exists := seen[identity]; exists && !reflect.DeepEqual(previous, rawTool) {
-				return nil, fmt.Errorf("responses Lite additional_tools contains conflicting definitions for %s", openAIResponsesLiteToolIdentityForError(rawTool))
-			}
+			// Long-lived Codex sessions append newer input[].additional_tools items
+			// when plugins or MCP servers reload with updated descriptions/children.
+			// Keep the latest declaration per (type, name) as the active definition.
 			seen[identity] = rawTool
 		}
 	}

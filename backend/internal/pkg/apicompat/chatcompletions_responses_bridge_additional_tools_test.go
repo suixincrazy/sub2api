@@ -50,3 +50,32 @@ func TestResponsesToChatCompletionsRequest_LowersAdditionalToolsForChatOnlyUpstr
 	require.False(t, *chat.ParallelToolCalls)
 	require.Equal(t, "medium", chat.ReasoningEffort)
 }
+
+func TestResponsesToChatCompletionsRequest_DeduplicatesRepeatedAdditionalToolsLastWins(t *testing.T) {
+	body := `{
+		"model":"gpt-6.2-sol","stream":true,"store":false,
+		"input":[
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"mcp__cua_repl","tools":[
+					{"type":"function","name":"js","description":"v1","parameters":{"type":"object"}},
+					{"type":"function","name":"js_reset","description":"reset","parameters":{"type":"object"}}
+				]}
+			]},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"turn 1"}]},
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"mcp__cua_repl","tools":[
+					{"type":"function","name":"js","description":"v2","parameters":{"type":"object"}}
+				]}
+			]},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"turn 2"}]}
+		]
+	}`
+	var req ResponsesRequest
+	require.NoError(t, json.Unmarshal([]byte(body), &req))
+
+	chat, err := ResponsesToChatCompletionsRequest(&req)
+	require.NoError(t, err)
+	require.Len(t, chat.Tools, 1)
+	require.Equal(t, "mcp__cua_repl__js", chat.Tools[0].Function.Name)
+	require.Equal(t, "v2", chat.Tools[0].Function.Description)
+}

@@ -56,23 +56,165 @@ func adaptDeepSeekCodexToolsWithHistory(body []byte, inherited apicompat.Respons
 	if err := decodeOpenAIJSONUseNumber(body, &req); err != nil {
 		return body, empty, err
 	}
+	if _, present := req["tools"]; !present && len(tools) > 0 {
+		req["tools"] = apicompat.RestoreInheritedResponsesClientToolDeclarations(tools, inherited)
+	}
+	supersededNamespaceTools := collectSupersededNamespaceToolsBeforeLift(req)
 	lifted, err := liftResponsesAdditionalTools(req)
 	if err != nil {
 		return body, empty, err
 	}
-	if lifted {
-		tools, _ := req["tools"].([]any)
-		req["tools"], err = mergeOpenAIResponsesLiteAdditionalTools(nil, tools)
-		if err != nil {
-			return body, empty, err
-		}
-	}
 	mapping, changed, err := apicompat.AdaptDeepSeekClientTools(req, inherited, tools)
-	if err != nil || (!lifted && !changed) {
+	if err != nil {
 		return body, mapping, err
+	}
+	if len(supersededNamespaceTools) > 0 && rewriteSupersededDeepSeekToolHistory(req["input"], supersededNamespaceTools) {
+		changed = true
+	}
+	if !lifted && !changed {
+		return body, mapping, nil
 	}
 	encoded, err := marshalOpenAIUpstreamJSON(req)
 	return encoded, mapping, err
+}
+
+type supersededNamespaceChild struct {
+	flat   string
+	custom bool
+}
+
+// collectSupersededNamespaceToolsBeforeLift records (namespace, child) entries
+// from top-level tools and input[].additional_tools before last-wins dedupe
+// replaces earlier namespace declarations. Historical calls to removed children
+// still need flattening/lowering so DeepSeek never sees raw namespace fields or
+// unlowered custom_tool_call items.
+func collectSupersededNamespaceToolsBeforeLift(req map[string]any) map[string]supersededNamespaceChild {
+	if req == nil {
+		return nil
+	}
+	var all []any
+	if top, ok := req["tools"].([]any); ok {
+		all = append(all, top...)
+	}
+	if input, ok := req["input"].([]any); ok {
+		for _, raw := range input {
+			item, ok := raw.(map[string]any)
+			if !ok || strings.TrimSpace(fmt.Sprint(item["type"])) != "additional_tools" {
+				continue
+			}
+			if additional, ok := item["tools"].([]any); ok {
+				all = append(all, additional...)
+			}
+		}
+	}
+	var out map[string]supersededNamespaceChild
+	for _, rawTool := range all {
+		tool, ok := rawTool.(map[string]any)
+		if !ok || strings.TrimSpace(firstNonEmptyString(tool["type"])) != "namespace" {
+			continue
+		}
+		ns := strings.TrimSpace(firstNonEmptyString(tool["name"]))
+		if ns == "" {
+			continue
+		}
+		children, _ := tool["tools"].([]any)
+		if len(children) == 0 {
+			children, _ = tool["children"].([]any)
+		}
+		for _, rawChild := range children {
+			child, ok := rawChild.(map[string]any)
+			if !ok {
+				continue
+			}
+			kind := strings.TrimSpace(firstNonEmptyString(child["type"]))
+			if kind != "function" && kind != "custom" {
+				continue
+			}
+			name := strings.TrimSpace(firstNonEmptyString(child["name"]))
+			if name == "" {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]supersededNamespaceChild)
+			}
+			out[ns+"\x00"+name] = supersededNamespaceChild{
+				flat:   ns + "__" + name,
+				custom: kind == "custom",
+			}
+		}
+	}
+	return out
+}
+
+func rewriteSupersededDeepSeekToolHistory(value any, known map[string]supersededNamespaceChild) bool {
+	changed := false
+	var visit func(any)
+	visit = func(v any) {
+		switch typed := v.(type) {
+		case []any:
+			for _, item := range typed {
+				visit(item)
+			}
+		case map[string]any:
+			typ := strings.TrimSpace(firstNonEmptyString(typed["type"]))
+			if typ == "function_call" || typ == "custom_tool_call" {
+				ns := strings.TrimSpace(firstNonEmptyString(typed["namespace"]))
+				name := strings.TrimSpace(firstNonEmptyString(typed["name"]))
+				if ns != "" && name != "" {
+					if child, ok := known[ns+"\x00"+name]; ok {
+						typed["name"] = child.flat
+						delete(typed, "namespace")
+						if typ == "custom_tool_call" && child.custom {
+							typed["type"] = "function_call"
+							argsJSON, _ := json.Marshal(map[string]string{"input": firstNonEmptyString(typed["input"])})
+							typed["arguments"] = string(argsJSON)
+							delete(typed, "input")
+							if id := strings.TrimSpace(firstNonEmptyString(typed["id"])); id != "" && !strings.HasPrefix(id, "fc") {
+								if strings.HasPrefix(id, "ctc_") {
+									typed["id"] = "fc_" + strings.TrimPrefix(id, "ctc_")
+								} else {
+									delete(typed, "id")
+								}
+							}
+						}
+						changed = true
+					}
+				}
+			}
+			for _, child := range typed {
+				visit(child)
+			}
+		}
+	}
+	visit(value)
+	return changed
+}
+
+// dedupeDeepSeekCodexLiftedTools reconciles repeated tool declarations lifted
+// from top-level tools and multiple input[].additional_tools items. Long-lived
+// Codex sessions append newer additional_tools items when plugins/MCP servers
+// reload or update tool descriptions/children; the latest declaration for a
+// given (type, name) identity supersedes earlier ones in place.
+func dedupeDeepSeekCodexLiftedTools(tools []any) []any {
+	if len(tools) <= 1 {
+		return tools
+	}
+	deduped := make([]any, 0, len(tools))
+	indexByIdentity := make(map[string]int, len(tools))
+	for _, rawTool := range tools {
+		identity := openAIResponsesLiteToolIdentity(rawTool)
+		if identity == "" {
+			deduped = append(deduped, rawTool)
+			continue
+		}
+		if idx, exists := indexByIdentity[identity]; exists {
+			deduped[idx] = rawTool
+			continue
+		}
+		indexByIdentity[identity] = len(deduped)
+		deduped = append(deduped, rawTool)
+	}
+	return deduped
 }
 
 func adaptOpenAIResponsesClientTools(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
