@@ -20,6 +20,7 @@ import (
 	"maps"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"slices"
@@ -153,6 +154,7 @@ type AccountTestService struct {
 	modelMetadataRegistryAt   time.Time
 	pluginManager             *PluginManager
 	openaiGatewayService      *OpenAIGatewayService
+	gatewayService            *GatewayService
 	agentIdentityTaskMu       sync.Mutex
 	agentIdentityWS           agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
@@ -449,6 +451,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 
 	// Route to platform-specific test method
+	if account.Platform == PlatformAnthropic && mode == APIProtocolResponses {
+		return s.testAnthropicResponses(c, account, modelID)
+	}
 	// Ollama Cloud 有专属测试路径（默认测试模型取账号可出站模型、原生 Responses 探针），
 	// 须先于下面按入站协议分流的通用分支。
 	if account.IsOllamaCloud() {
@@ -498,6 +503,40 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 
 	return s.testClaudeAccountConnection(c, account, modelID, prompt)
+}
+
+// Exercise the actual bridge on the selected account. Keep the admin request
+// headers and the modal's SSE envelope separate from the inference request.
+func (s *AccountTestService) testAnthropicResponses(c *gin.Context, account *Account, model string) error {
+	if s.gatewayService == nil {
+		return s.sendErrorAndEnd(c, "Anthropic gateway is unavailable")
+	}
+	if model == "" {
+		model = claude.DefaultTestModel
+	}
+	body, err := json.Marshal(gin.H{
+		"model": model, "input": keepalivePrompt, "max_output_tokens": keepaliveMaxTokens, "stream": true,
+	})
+	if err != nil {
+		return s.sendErrorAndEnd(c, "Cannot create Responses test request")
+	}
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("X-Accel-Buffering", "no")
+	s.sendEvent(c, TestEvent{Type: "test_start", Model: model})
+	rec := httptest.NewRecorder()
+	probe, _ := gin.CreateTestContext(rec)
+	ctx := c.Request.Context()
+	probe.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	probe.Request.Header.Set("Content-Type", "application/json")
+	if _, err := s.gatewayService.ForwardAsResponses(ctx, probe, account, body, nil); err != nil {
+		var upstream *UpstreamFailoverError
+		if errors.As(err, &upstream) {
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Responses → Messages: upstream HTTP %d", upstream.StatusCode))
+		}
+		return s.sendErrorAndEnd(c, "Responses → Messages: "+sanitizeUpstreamErrorMessage(err.Error()))
+	}
+	return s.processOpenAIStream(c, rec.Body)
 }
 
 // testModelRoutedAccountConnection probes the native endpoint for the selected

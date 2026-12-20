@@ -187,6 +187,27 @@ describe('AccountTestModal', () => {
     })
   })
 
+  it('Anthropic defaults to Messages and can test Responses on the same account', async () => {
+    getAvailableModels.mockResolvedValue([{ id: 'claude-sonnet-4-6', display_name: 'Claude' }])
+    global.fetch = vi.fn().mockImplementation(async () =>
+      createStreamResponse(['data: {"type":"test_complete","success":true}\n'])
+    )
+    const wrapper = mountModal({ id: 42, name: 'Claude', platform: 'anthropic', type: 'apikey', status: 'active' })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.accounts.anthropic.inboundProtocol')
+    const vm = wrapper.vm as any
+    expect(vm.anthropicTestModeOptions.map((o: { label: string }) => o.label)).toEqual([
+      'Messages · /v1/messages', 'Responses · /v1/responses'
+    ])
+    await vm.startTest()
+    vm.testMode = 'responses'
+    await vm.startTest()
+    const calls = vi.mocked(global.fetch).mock.calls
+    expect(calls.map(([url]) => String(url).endsWith('/admin/accounts/42/test'))).toEqual([true, true])
+    expect(calls.map(([, opts]) => JSON.parse(String(opts?.body)).mode)).toEqual(['default', 'responses'])
+  })
+
   it('OpenAI Compact 探测会携带 compact 测试模式', async () => {
     getAvailableModels.mockResolvedValue([
       { id: 'gpt-5.4', display_name: 'GPT-5.4' }

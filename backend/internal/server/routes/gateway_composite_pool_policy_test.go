@@ -239,7 +239,7 @@ type poolPolicyRouterInput struct {
 	group    *service.Group
 	accounts []service.Account
 	cache    *countingConcurrencyCache
-	upstream *captureUpstream
+	upstream service.HTTPUpstream
 	apiKeyID int64
 }
 

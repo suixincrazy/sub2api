@@ -70,15 +70,18 @@
         />
       </div>
 
-      <div v-if="isOpenAIAccount" class="space-y-1.5">
+      <div v-if="isOpenAIAccount || isAnthropicAccount" class="space-y-1.5">
         <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
-          {{ t('admin.accounts.openai.testMode') }}
+          {{ isAnthropicAccount ? t('admin.accounts.anthropic.inboundProtocol') : t('admin.accounts.openai.testMode') }}
         </label>
         <Select
           v-model="testMode"
-          :options="openAITestModeOptions"
+          :options="isAnthropicAccount ? anthropicTestModeOptions : openAITestModeOptions"
           :disabled="status === 'connecting'"
         />
+        <p v-if="isAnthropicAccount" class="text-xs text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.anthropic.inboundProtocolHint') }}
+        </p>
       </div>
 
       <div v-if="supportsPromptInput" class="space-y-1.5">
@@ -413,7 +416,7 @@ const generatedImages = ref<PreviewMedia[]>([])
 const generatedAudios = ref<PreviewMedia[]>([])
 const generatedVideos = ref<PreviewMedia[]>([])
 const previewImageUrl = ref('')
-const testMode = ref<'default' | 'compact'>('default')
+const testMode = ref<'default' | 'compact' | 'responses'>('default')
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
 const uploadImageDataURL = ref('')
 const uploadImagePreview = ref('')
@@ -423,6 +426,11 @@ const uploadAudioName = ref('')
 const imageFileInput = ref<HTMLInputElement | null>(null)
 const audioFileInput = ref<HTMLInputElement | null>(null)
 const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
+const isAnthropicAccount = computed(() => props.account?.platform === 'anthropic')
+const anthropicTestModeOptions = [
+  { value: 'default', label: 'Messages · /v1/messages' },
+  { value: 'responses', label: 'Responses · /v1/responses' }
+]
 const isGrokAccount = computed(() => props.account?.platform === 'grok')
 const openAITestModeOptions = computed(() => [
   { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
@@ -651,6 +659,9 @@ const promptInputHint = computed(() => {
 })
 
 const testModeSummary = computed(() => {
+  if (isAnthropicAccount.value) {
+    return testMode.value === 'responses' ? 'Responses → Messages' : 'Messages'
+  }
   if (isGrokAccount.value) {
     switch (grokTestMode.value) {
       case 'video':
@@ -854,7 +865,7 @@ const startTest = async () => {
       model_id: showModelSelect.value ? selectedModelId.value : '',
       prompt: supportsPromptInput.value ? testPrompt.value.trim() : ''
     }
-    if (isOpenAIAccount.value) {
+    if (isOpenAIAccount.value || isAnthropicAccount.value) {
       requestBody.mode = testMode.value
     }
     if (isGrokAccount.value) {

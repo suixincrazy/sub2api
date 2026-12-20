@@ -237,6 +237,32 @@ func transformBedrockInvocationMetrics(data []byte) []byte {
 	return data
 }
 
+// Decode one frame at a time for the Responses bridge. Closing the reader must
+// interrupt an in-flight upstream read on timeout or client disconnect.
+type bedrockMessagesReader struct {
+	io.Closer
+	decoder *bedrockEventStreamDecoder
+	pending []byte
+}
+
+func (r *bedrockMessagesReader) Read(p []byte) (int, error) {
+	if len(r.pending) == 0 {
+		payload, err := r.decoder.Decode()
+		if err != nil {
+			return 0, err
+		}
+		data := extractBedrockChunkData(payload)
+		if len(data) == 0 {
+			return 0, errors.New("invalid Bedrock message chunk")
+		}
+		r.pending = append([]byte("data: "), transformBedrockInvocationMetrics(data)...)
+		r.pending = append(r.pending, '\n', '\n')
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
+}
+
 // bedrockEventStreamDecoder 解码 AWS EventStream 二进制帧
 // EventStream 帧格式：
 //

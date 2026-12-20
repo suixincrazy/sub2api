@@ -63,13 +63,25 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	// 1. Lower Codex client-side tools to function tools understood by Anthropic.
 	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsForAnthropic(body)
 	if err != nil {
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Invalid Responses tools")
 		return nil, fmt.Errorf("adapt responses client tools: %w", err)
 	}
 
 	// 2. Parse Responses request
 	var responsesReq apicompat.ResponsesRequest
 	if err := json.Unmarshal(adaptedBody, &responsesReq); err != nil {
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Invalid Responses request")
 		return nil, fmt.Errorf("parse responses request: %w", err)
+	}
+	if account.Platform == PlatformAnthropic && strings.TrimSpace(responsesReq.PreviousResponseID) != "" {
+		err := errors.New("Anthropic Messages requires the full conversation in input; previous_response_id is not supported")
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	if input := bytes.TrimSpace(responsesReq.Input); len(input) == 0 || (input[0] != '"' && input[0] != '[') {
+		err := errors.New("input must be a string or array")
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
 	}
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
@@ -77,7 +89,15 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	// 3. Convert Responses → Anthropic
 	// Resolve the final upstream model before model-specific conversion.
 	mappedModel := originalModel
-	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
+	if account.IsBedrock() {
+		var ok bool
+		mappedModel, ok = ResolveBedrockModelID(account, originalModel)
+		if !ok {
+			err := fmt.Errorf("unsupported bedrock model: %s", originalModel)
+			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+	} else if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(originalModel)
 	}
 	if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
@@ -85,7 +105,7 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		if normalized != originalModel {
 			mappedModel = normalized
 		}
-	} else if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey {
+	} else if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey && !account.IsBedrock() {
 		normalized := claude.NormalizeModelID(originalModel)
 		if normalized != originalModel {
 			mappedModel = normalized
@@ -98,15 +118,12 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	responsesReq.Model = mappedModel
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
 	if err != nil {
-		if isClaude55SignedThinkingModel(mappedModel) {
-			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		}
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
 
-	// 3. Force upstream streaming (Anthropic works best with streaming)
+	// 4. Force upstream streaming (Anthropic works best with streaming)
 	anthropicReq.Stream = true
-	reqStream := true
 
 	logger.L().Debug("gateway forward_as_responses: model mapping applied",
 		zap.Int64("account_id", account.ID),
@@ -136,50 +153,9 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	// 7. Enforce cache_control block limit
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
-	// 8. Get access token
-	token, tokenType, err := s.GetAccessToken(ctx, account)
+	resp, forwardedBody, err := s.sendResponsesAsMessages(ctx, c, account, anthropicBody, originalModel, mappedModel, shouldMimicClaudeCode)
 	if err != nil {
-		return nil, fmt.Errorf("get access token: %w", err)
-	}
-
-	// 9. Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
-
-	// 10. Build and send the request, recovering a concurrent token rotation once.
-	var upstreamReq *http.Request
-	var forwardedBody []byte
-	var resp *http.Response
-	for retriedRotatedToken := false; ; {
-		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
-		releaseUpstreamCtx()
-		if err != nil {
-			return nil, fmt.Errorf("build upstream request: %w", err)
-		}
-		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
-		if err != nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
-				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
-			}, transportFailoverSpec{
-				Reason:       GatewayFailureReason("anthropic_forward_responses_transport"),
-				ResponseBody: openAITransportFailoverBody,
-			})
-		}
-		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
-			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
-				_ = resp.Body.Close()
-				token = rotatedToken
-				retriedRotatedToken = true
-				continue
-			}
-		}
-		break
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -188,7 +164,7 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	reasoningEffort := NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 
-	// 12. Handle error response with failover
+	// Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, _ := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
@@ -198,9 +174,18 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
 		// Apply account policies even for statuses outside the default failover list.
+		modelKey := mappedModel
+		if account.IsBedrock() {
+			modelKey = bedrockSchedulingModelKey(ctx, account, originalModel)
+			if isBedrockContentFilterError(resp.StatusCode, respBody) {
+				setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
+				writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", upstreamMsg)
+				return nil, fmt.Errorf("bedrock content filter: %s", upstreamMsg)
+			}
+		}
 		shouldDisable := false
 		if s.rateLimitService != nil {
-			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel)
+			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, modelKey)
 		}
 		if shouldDisable || s.shouldFailoverUpstreamError(resp.StatusCode) {
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -253,7 +238,17 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	// 13. Handle normal response (convert Anthropic → Responses)
+	// Normalize the upstream wire format before the existing Responses converters.
+	if account.IsBedrock() {
+		resp.Body = &bedrockMessagesReader{Closer: resp.Body, decoder: newBedrockEventStreamDecoder(resp.Body)}
+		resp.Header.Set("Content-Type", "text/event-stream")
+	} else if isJSONMediaType(resp.Header.Get("Content-Type")) {
+		// Some Messages relays ignore stream=true and return a complete message.
+		if err := s.normalizeResponsesMessageBody(c, resp); err != nil {
+			return nil, err
+		}
+	}
+
 	var result *ForwardResult
 	var handleErr error
 	if clientStream {
@@ -271,6 +266,106 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	}
 
 	return result, handleErr
+}
+
+func (s *GatewayService) normalizeResponsesMessageBody(c *gin.Context, resp *http.Response) error {
+	reader := bufio.NewReader(resp.Body)
+	prefix, _ := reader.Peek(6)
+	if bytes.HasPrefix(prefix, []byte("data:")) || bytes.HasPrefix(prefix, []byte("event:")) || bytes.HasPrefix(prefix, []byte(":")) {
+		// A mislabeled event stream must still stream without buffering.
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{reader, resp.Body}
+		return nil
+	}
+	raw, err := ReadUpstreamResponseBody(reader, s.cfg, c, openAITooLargeError)
+	if err != nil {
+		return err
+	}
+	var msg apicompat.AnthropicResponse
+	if json.Unmarshal(raw, &msg) != nil || msg.Type != "message" || msg.Content == nil {
+		writeResponsesError(c, http.StatusBadGateway, "server_error", "Invalid Anthropic Messages response")
+		return errors.New("invalid Anthropic Messages response")
+	}
+	// Reuse both converters, including tool restoration, usage and stop semantics.
+	var events bytes.Buffer
+	encoder := json.NewEncoder(&events)
+	emit := func(event apicompat.AnthropicStreamEvent) {
+		events.WriteString("data: ")
+		_ = encoder.Encode(event)
+		events.WriteByte('\n')
+	}
+	blocks := msg.Content
+	msg.Content = nil
+	emit(apicompat.AnthropicStreamEvent{Type: "message_start", Message: &msg})
+	for i, block := range blocks {
+		text := block.Text
+		block.Text = ""
+		emit(apicompat.AnthropicStreamEvent{Type: "content_block_start", Index: &i, ContentBlock: &block})
+		if text != "" {
+			emit(apicompat.AnthropicStreamEvent{Type: "content_block_delta", Index: &i, Delta: &apicompat.AnthropicDelta{Type: "text_delta", Text: text}})
+		}
+		emit(apicompat.AnthropicStreamEvent{Type: "content_block_stop", Index: &i})
+	}
+	emit(apicompat.AnthropicStreamEvent{Type: "message_delta", Delta: &apicompat.AnthropicDelta{StopReason: apicompat.AnthropicStopReasonString(msg.StopReason)}, Usage: &msg.Usage})
+	emit(apicompat.AnthropicStreamEvent{Type: "message_stop"})
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(&events)
+	return nil
+}
+
+func (s *GatewayService) sendResponsesAsMessages(ctx context.Context, c *gin.Context, account *Account, anthropicBody []byte, originalModel, mappedModel string, shouldMimicClaudeCode bool) (*http.Response, []byte, error) {
+	const reqStream = true
+	if account.IsBedrock() {
+		resp, err := s.sendBedrockMessages(ctx, c, account, anthropicBody, originalModel, mappedModel, reqStream)
+		return resp, anthropicBody, err
+	}
+
+	token, tokenType, err := s.GetAccessToken(ctx, account)
+	if err != nil {
+		return nil, nil, fmt.Errorf("get access token: %w", err)
+	}
+
+	proxyURL := ""
+	if account.ProxyID != nil && account.Proxy != nil {
+		proxyURL = account.Proxy.URL()
+	}
+
+	// Recover a concurrent token rotation once.
+	var upstreamReq *http.Request
+	var forwardedBody []byte
+	var resp *http.Response
+	for retriedRotatedToken := false; ; {
+		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
+		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
+		releaseUpstreamCtx()
+		if err != nil {
+			return nil, nil, fmt.Errorf("build upstream request: %w", err)
+		}
+		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
+			}, transportFailoverSpec{
+				Reason:       GatewayFailureReason("anthropic_forward_responses_transport"),
+				ResponseBody: openAITransportFailoverBody,
+			})
+		}
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
+			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+				_ = resp.Body.Close()
+				token = rotatedToken
+				retriedRotatedToken = true
+				continue
+			}
+		}
+		break
+	}
+	return resp, forwardedBody, nil
 }
 
 func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
@@ -517,20 +612,14 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	streamStatus := &anthropicCompatStream{body: resp.Body}
 
 	for scanner.Scan() {
-		line := scanner.Text()
-		eventType, ok := parseAnthropicSSEField(line, "event")
-		if !ok {
+		// The JSON type is authoritative; SSE event fields are optional.
+		payload, ok := parseAnthropicSSEField(scanner.Text(), "data")
+		if !ok || payload == "" {
 			continue
 		}
-
-		// Read the data line
-		if !scanner.Scan() {
+		if payload == "[DONE]" {
+			streamStatus.sawTerminal = true
 			break
-		}
-		dataLine := scanner.Text()
-		payload, ok := parseAnthropicSSEField(dataLine, "data")
-		if !ok {
-			continue
 		}
 
 		var event apicompat.AnthropicStreamEvent
@@ -538,7 +627,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			logger.L().Warn("forward_as_responses buffered: failed to parse event",
 				zap.Error(err),
 				zap.String("request_id", requestID),
-				zap.String("event_type", eventType),
+				zap.String("event_type", event.Type),
 			)
 			continue
 		}
@@ -801,19 +890,12 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if !ok {
 			break
 		}
-		eventType, ok := parseAnthropicSSEField(line, "event")
-		if !ok {
+		payload, ok := parseAnthropicSSEField(line, "data")
+		if !ok || payload == "" {
 			continue
 		}
-
-		// Read data line
-		dataLine, ok := stream.nextLine()
-		if !ok {
+		if payload == "[DONE]" {
 			break
-		}
-		payload, ok := parseAnthropicSSEField(dataLine, "data")
-		if !ok {
-			continue
 		}
 
 		var restored [2][]byte
@@ -829,7 +911,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				logger.L().Warn("forward_as_responses stream: failed to parse event",
 					zap.Error(err),
 					zap.String("request_id", requestID),
-					zap.String("event_type", eventType),
+					zap.String("event_type", event.Type),
 				)
 				continue
 			}
