@@ -2,7 +2,7 @@ export default {
     settings: {
       codexHistoryFilter: {
         title: "Codex 历史过滤",
-        description: "在 Sub2API 内直接清理 Responses 历史，无需本地过滤层或 CC Switch。",
+        description: "在 Sub2API 内清理 Responses 历史。转到 Anthropic 的请求保留完整历史，以便工具调用续聊。",
         enabled: "启用 Codex 历史过滤",
         saving: "正在保存…",
         active: "网关默认已启用；OpenAI 账号的独立设置优先。",

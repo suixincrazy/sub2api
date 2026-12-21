@@ -1923,8 +1923,43 @@ func TestOpus55SignedThinkingResponsesRoundTrip(t *testing.T) {
 	require.Equal(t, block, blocks[0])
 	require.Equal(t, "tool_use", blocks[1].Type)
 	// Arbitrary OpenAI ciphertext must never be treated as an Anthropic signature.
-	_, _, err = convertResponsesInputToAnthropic("", json.RawMessage(`[{"type":"reasoning","encrypted_content":"anthropic-thinking-v1:!"}]`), true)
+	_, _, err = convertResponsesInputToAnthropic("", json.RawMessage(`[{"type":"reasoning","encrypted_content":"anthropic-thinking-v1:!"}]`), anthropicThinkingEnvelopePrefix)
 	require.Error(t, err)
+}
+
+func TestGeminiMessagesHistoryKeepsSignedTurnsScopedToMappedModel(t *testing.T) {
+	const model = "gemini-4-neon-cc-format"
+	signed := AnthropicContentBlock{Type: "thinking", Thinking: "plan", Signature: "original-signature"}
+	response := AnthropicToResponsesResponse(&AnthropicResponse{Model: model, Content: []AnthropicContentBlock{
+		signed, {Type: "tool_use", ID: "call_new", Name: "lookup", Input: json.RawMessage(`{}`)},
+	}})
+	raw, err := json.Marshal(response.Output)
+	require.NoError(t, err)
+	input := json.RawMessage(`[
+		{"role":"user","content":"lookup"},
+		{"type":"function_call","call_id":"call_old","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_old","output":"previous"},
+		{"type":"reasoning","encrypted_content":"opaque-openai"},
+		` + string(raw[1:len(raw)-1]) + `,
+		{"type":"function_call_output","call_id":"call_new","output":"latest"}
+	]`)
+	converted, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: input})
+	require.NoError(t, err)
+	require.Len(t, converted.Messages, 5)
+	require.Equal(t, signed, parseContentBlocks(converted.Messages[3].Content)[0])
+	before := string(converted.Messages[3].Content)
+	require.True(t, converted.RecoverUnsignedToolHistory())
+	require.Contains(t, string(converted.Messages[2].Content), "previous")
+	require.Equal(t, before, string(converted.Messages[3].Content))
+	require.Equal(t, "tool_result", parseContentBlocks(converted.Messages[4].Content)[0].Type)
+	require.False(t, converted.RecoverUnsignedToolHistory())
+	for _, other := range []string{"gemini-4-carbon-cc-format", "claude-opus-5-5"} {
+		foreign, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: other, Input: input})
+		require.NoError(t, err)
+		wire, err := json.Marshal(foreign)
+		require.NoError(t, err)
+		require.NotContains(t, string(wire), "original-signature")
+	}
 }
 
 func TestSonnet55ResponsesThinkingAndSampling(t *testing.T) {

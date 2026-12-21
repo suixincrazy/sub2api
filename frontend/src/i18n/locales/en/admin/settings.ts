@@ -2,7 +2,7 @@ export default {
     settings: {
       codexHistoryFilter: {
         title: "Codex history filter",
-        description: "Clean Responses history inside Sub2API without a local filter or CC Switch.",
+        description: "Clean Responses history inside Sub2API. Requests routed to Anthropic keep the full history for tool continuations.",
         enabled: "Enable Codex history filtering",
         saving: "Saving…",
         active: "Gateway default enabled; individual OpenAI account settings take precedence.",

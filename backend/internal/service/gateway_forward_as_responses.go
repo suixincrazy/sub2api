@@ -116,6 +116,18 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
+	// Codex can pin the top-level effort for prompt caching. Fold the active
+	// (already policy-adjusted) turn into Messages before dropping input items.
+	_, effort := latestResponsesInputEffort(adaptedBody, recognizedResponsesEffort(originalModel))
+	if effort == "" && (responsesReq.Reasoning == nil || responsesReq.Reasoning.Effort == "") {
+		effort = gjson.GetBytes(adaptedBody, "reasoning_effort").Str
+	}
+	if normalized := normalizeReasoningEffortMappingSource(effort); normalized != "" {
+		if responsesReq.Reasoning == nil {
+			responsesReq.Reasoning = &apicompat.ResponsesReasoning{}
+		}
+		responsesReq.Reasoning.Effort = normalized
+	}
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
 	if err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -157,10 +169,25 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusBadRequest && account.Type == AccountTypeAPIKey && apicompat.IsGeminiMessagesModel(mappedModel) {
+		raw, readErr := s.readUpstreamErrorBody(resp)
+		_ = resp.Body.Close()
+		if readErr == nil && isMissingThoughtSignatureError(raw) && anthropicReq.RecoverUnsignedToolHistory() {
+			recovered, marshalErr := json.Marshal(anthropicReq)
+			if marshalErr != nil {
+				return nil, fmt.Errorf("marshal recovered Messages history: %w", marshalErr)
+			}
+			resp, forwardedBody, err = s.sendResponsesAsMessages(ctx, c, account, enforceCacheControlLimit(recovered), originalModel, mappedModel, false)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+	}
 	defer func() { _ = resp.Body.Close() }()
 
 	// Bill the final Anthropic effort after conversion and account normalization.
-	// For example, OpenAI xhigh is forwarded as output_config.effort=max.
 	reasoningEffort := NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 
@@ -172,6 +199,14 @@ func (s *GatewayService) forwardAsResponsesOnce(
 
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
+
+		// Invalid tool history is a request error, not an account outage.
+		if resp.StatusCode == http.StatusBadRequest && apicompat.IsGeminiMessagesModel(mappedModel) && isMissingThoughtSignatureError(respBody) {
+			setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
+			err := errors.New("Gemini requires the original thought_signature. Replay reasoning.encrypted_content with the tool call or start a new conversation")
+			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
 
 		// Apply account policies even for statuses outside the default failover list.
 		modelKey := mappedModel
@@ -707,7 +742,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
 
 	// Convert to Responses format
-	if isClaude55SignedThinkingModel(mappedModel) {
+	if isClaude55SignedThinkingModel(mappedModel) || apicompat.IsGeminiMessagesModel(mappedModel) {
 		finalResp.Model = mappedModel
 	}
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
@@ -773,7 +808,8 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	state := apicompat.NewAnthropicEventToResponsesState()
 	state.Model = originalModel
-	state.PreserveThinkingSignatures = isClaude55SignedThinkingModel(mappedModel)
+	state.ThinkingModel = mappedModel
+	state.PreserveThinkingSignatures = isClaude55SignedThinkingModel(mappedModel) || apicompat.IsGeminiMessagesModel(mappedModel)
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	var usage ClaudeUsage

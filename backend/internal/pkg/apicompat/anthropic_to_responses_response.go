@@ -2,6 +2,7 @@ package apicompat
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +19,21 @@ import (
 
 const anthropicThinkingEnvelopePrefix = "anthropic-thinking-v1:"
 
-func encodeAnthropicThinking(block AnthropicContentBlock) string {
+func geminiMessagesModel(model string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+}
+
+// Bind replay to the mapped model, without publishing its name in the item.
+func geminiMessagesPrefix(model string) string {
+	id := sha256.Sum256([]byte(geminiMessagesModel(model)))
+	return "gemini-messages-v1:" + hex.EncodeToString(id[:12]) + ":"
+}
+
+func IsGeminiMessagesModel(model string) bool {
+	return strings.HasPrefix(geminiMessagesModel(model), "gemini-")
+}
+
+func encodeAnthropicThinking(block AnthropicContentBlock, model string) string {
 	// Only fields belonging to the signed thinking block are retained.
 	payload, _ := json.Marshal(struct {
 		Type      string `json:"type"`
@@ -26,7 +41,11 @@ func encodeAnthropicThinking(block AnthropicContentBlock) string {
 		Signature string `json:"signature,omitempty"`
 		Data      string `json:"data,omitempty"`
 	}{block.Type, block.Thinking, block.Signature, block.Data})
-	return anthropicThinkingEnvelopePrefix + base64.RawStdEncoding.EncodeToString(payload)
+	prefix := anthropicThinkingEnvelopePrefix
+	if IsGeminiMessagesModel(model) {
+		prefix = geminiMessagesPrefix(model)
+	}
+	return prefix + base64.RawStdEncoding.EncodeToString(payload)
 }
 
 func anthropicCacheCreationInputTokens(usage AnthropicUsage) int {
@@ -66,12 +85,13 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 
 	var outputs []ResponsesOutput
 	var msgParts []ResponsesContentPart
+	preserve := IsGeminiMessagesModel(resp.Model) || claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)
 
 	for _, block := range resp.Content {
 		switch block.Type {
 		case "thinking", "redacted_thinking":
-			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && (block.Signature != "" || block.Data != "") {
-				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: encodeAnthropicThinking(block)}
+			if preserve && (block.Signature != "" || block.Data != "") {
+				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: encodeAnthropicThinking(block, resp.Model)}
 				if block.Thinking != "" {
 					item.Summary = []ResponsesSummary{{Type: "summary_text", Text: block.Thinking}}
 				}
@@ -89,7 +109,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				})
 			}
 		case "text":
-			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && block.Text != "" {
+			if preserve && block.Text != "" {
 				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: block.Text}}})
 				continue
 			}
@@ -232,6 +252,7 @@ type AnthropicEventToResponsesState struct {
 	CurrentSummary             string // reasoning
 	CurrentThinking            AnthropicContentBlock
 	PreserveThinkingSignatures bool
+	ThinkingModel              string // mapped model; Model is the public alias
 	textAccumBuffer            *strings.Builder
 	currentArgsBuffer          *strings.Builder
 	currentSummaryBuffer       *strings.Builder
@@ -486,6 +507,12 @@ func ResponsesEventToSSE(evt ResponsesStreamEvent) (string, error) {
 func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	if evt.Message != nil {
 		state.ResponseID = evt.Message.ID
+		if state.ThinkingModel == "" {
+			state.ThinkingModel = evt.Message.Model
+		}
+		if IsGeminiMessagesModel(state.ThinkingModel) {
+			state.PreserveThinkingSignatures = true
+		}
 		state.PreserveThinkingSignatures = state.PreserveThinkingSignatures || claude.IsOpus55(evt.Message.Model) || claude.IsSonnet55(evt.Message.Model) || claude.IsHaiku55(evt.Message.Model) || claude.IsFable52(evt.Message.Model) || claude.IsMythos52(evt.Message.Model)
 		if state.Model == "" {
 			state.Model = evt.Message.Model
@@ -853,7 +880,7 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 	case "reasoning":
 		if state.PreserveThinkingSignatures && (state.CurrentThinking.Signature != "" || state.CurrentThinking.Data != "") {
 			state.CurrentThinking.Thinking = state.CurrentSummary
-			item.EncryptedContent = encodeAnthropicThinking(state.CurrentThinking)
+			item.EncryptedContent = encodeAnthropicThinking(state.CurrentThinking, state.ThinkingModel)
 		}
 		if state.CurrentSummary != "" {
 			item.Summary = []ResponsesSummary{{Type: "summary_text", Text: state.CurrentSummary}}

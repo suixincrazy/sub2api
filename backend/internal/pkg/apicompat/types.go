@@ -570,10 +570,10 @@ type ResponsesOutput struct {
 	Action *WebSearchAction `json:"action,omitempty"`
 }
 
-// MarshalJSON keeps message and tool_search_call items consistent with their
-// streamed representation. Other output types retain their default encoding.
+// Keep signed reasoning items consistent with their streamed representation:
+// a signature-only block still needs summary: [] on the wire.
 func (o ResponsesOutput) MarshalJSON() ([]byte, error) {
-	if o.Type == "message" || o.Type == "tool_search_call" {
+	if o.Type == "message" || o.Type == "tool_search_call" || (o.Type == "reasoning" && o.EncryptedContent != "" && len(o.Summary) == 0) {
 		return json.Marshal(responsesItemWire(&o))
 	}
 	type responsesOutputAlias ResponsesOutput

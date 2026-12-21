@@ -109,7 +109,9 @@ func historyFilterRouter(t *testing.T, enabled bool, handler gin.HandlerFunc) (*
 			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
-		c.Set(string(ContextKeyAPIKey), allowlistAPIKey(true, "mock-model"))
+		key := allowlistAPIKey(true, "mock-model")
+		key.Group.Platform = service.PlatformGemini
+		c.Set(string(ContextKeyAPIKey), key)
 		c.Next()
 	})
 	router.Use(filter.Prepare, GroupModelAllowlist(), filter.Apply)
@@ -131,6 +133,42 @@ func historyFilterRequest(router *gin.Engine, method, path string, body []byte, 
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, req)
 	return response
+}
+
+func TestCodexHistoryFilterPreservesAnthropicResponsesHistory(t *testing.T) {
+	for _, platform := range []string{service.PlatformAnthropic, service.PlatformComposite} {
+		t.Run(platform, func(t *testing.T) {
+			svc := service.NewSettingService(&panelRateLimitStubRepo{}, nil)
+			require.NoError(t, svc.SetCodexHistoryFilterEnabled(context.Background(), true))
+			filter := NewCodexHistoryFilter(svc)
+			router := gin.New()
+			router.POST("/v1/responses", func(c *gin.Context) {
+				key := allowlistAPIKey(true, "mock-model")
+				key.Group.Platform = platform
+				c.Set(string(ContextKeyAPIKey), key)
+			}, filter.Prepare, GroupModelAllowlist(), func(c *gin.Context) {
+				if platform == service.PlatformComposite {
+					c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), service.PlatformAnthropic))
+				}
+			}, filter.Apply, func(c *gin.Context) {
+				raw, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+				require.NoError(t, err)
+				require.False(t, codexhistory.Enabled(c.Request.Context()))
+				c.Data(200, "application/json", raw)
+			})
+			var compressed bytes.Buffer
+			writer := gzip.NewWriter(&compressed)
+			_, err := writer.Write([]byte(historyFilterSample))
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			rec := historyFilterRequest(router, http.MethodPost, "/v1/responses", compressed.Bytes(), map[string]string{"Content-Encoding": "gzip"})
+			require.Equal(t, 200, rec.Code)
+			require.Equal(t, historyFilterSample, rec.Body.String())
+			status, err := svc.GetCodexHistoryFilterStatus(context.Background())
+			require.NoError(t, err)
+			require.Zero(t, status.Stats.FilteredRequests)
+		})
+	}
 }
 
 func TestCodexHistoryFilterDefersOpenAIUntilAccountSelection(t *testing.T) {

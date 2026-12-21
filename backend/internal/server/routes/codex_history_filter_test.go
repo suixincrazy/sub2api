@@ -33,7 +33,7 @@ func TestNativeCodexHistoryFilterMountedOnAllResponsesAliases(t *testing.T) {
 		AsyncImage: handler.NewAsyncImageHandler(nil, nil),
 	}, middleware.APIKeyAuthMiddleware(func(c *gin.Context) {
 		groupID := int64(1)
-		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{GroupID: &groupID, Group: &service.Group{Platform: service.PlatformAnthropic}})
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{GroupID: &groupID, Group: &service.Group{Platform: service.PlatformGemini}})
 		c.Next()
 	}), nil, nil, nil, settings, nil, &config.Config{Gateway: config.GatewayConfig{MaxBodySize: 1 << 20}})
 	for _, prefix := range []string{"", "/v1", "/backend-api/codex"} {

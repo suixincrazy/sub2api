@@ -23,8 +23,8 @@ func NewCodexHistoryFilter(settings *service.SettingService) *CodexHistoryFilter
 	return &CodexHistoryFilter{settings: settings}
 }
 
-// OpenAI requests retain the original body until account selection. Other
-// providers are decoded here and filtered after model admission and routing.
+// The Messages converter needs complete signed history. Composite groups
+// may only resolve to Anthropic after model admission, so check again in Apply.
 func (f *CodexHistoryFilter) Prepare(c *gin.Context) {
 	route := c.FullPath()
 	if !strings.HasSuffix(route, "/responses") && !strings.Contains(route, "/responses/") {
@@ -35,6 +35,10 @@ func (f *CodexHistoryFilter) Prepare(c *gin.Context) {
 	responses := valid && suffix == ""
 	compact := valid && (suffix == "/compact" || strings.HasPrefix(suffix, "/compact/"))
 	if (!responses && !compact) || (c.Request.Method != http.MethodPost && c.Request.Method != http.MethodGet) {
+		c.Next()
+		return
+	}
+	if codexHistoryPlatform(c) == service.PlatformAnthropic {
 		c.Next()
 		return
 	}
@@ -119,6 +123,10 @@ func (f *CodexHistoryFilter) recordResponse(c *gin.Context) {
 }
 
 func (f *CodexHistoryFilter) Apply(c *gin.Context) {
+	if codexHistoryPlatform(c) == service.PlatformAnthropic {
+		c.Next()
+		return
+	}
 	if state := service.CodexHistoryFilterRequestFromContext(c); state != nil {
 		if codexHistoryNeedsAccountPolicy(c) || !state.DefaultEnabled {
 			c.Next()
@@ -177,9 +185,14 @@ func (f *CodexHistoryFilter) recordFiltered(c *gin.Context, result codexhistory.
 }
 
 func codexHistoryNeedsAccountPolicy(c *gin.Context) bool {
+	platform := codexHistoryPlatform(c)
+	return platform == service.PlatformOpenAI || platform == service.PlatformComposite
+}
+
+func codexHistoryPlatform(c *gin.Context) string {
 	apiKey, ok := GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil || apiKey.Group == nil {
-		return false
+		return ""
 	}
 	platform := apiKey.Group.Platform
 	if platform == service.PlatformComposite {
@@ -187,7 +200,7 @@ func codexHistoryNeedsAccountPolicy(c *gin.Context) bool {
 			platform = target
 		}
 	}
-	return platform == service.PlatformOpenAI || platform == service.PlatformComposite
+	return platform
 }
 
 func (f *CodexHistoryFilter) reject(c *gin.Context, err *codexhistory.Error) {
