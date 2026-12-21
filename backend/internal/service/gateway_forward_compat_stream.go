@@ -41,11 +41,17 @@ type anthropicCompatStream struct {
 	sawMessageStart    bool
 	// sawTerminal 表示上游已发出 message_stop、带 stop_reason 的 message_delta 或 [DONE]。
 	sawTerminal bool
+	// 首内容保护（仅在调用 enablePreContentProtection 时启用）：
+	// 在首个真实内容事件到来之前，忽略上游 ping/注释/message_start，超时中止上游以支持 0 字节换号。
+	firstContentTimeout  time.Duration
+	firstContentDeadline time.Time
+	firstContentTimer    *time.Timer
+	realContentStarted   bool
 	// upstreamErr* 记录上游流内的 error 事件；收到后调用方结束读取。
 	upstreamErrType    string
 	upstreamErrMessage string
 	upstreamErrPayload string
-	// readErr 是上游流结束的原因（io.EOF、读错误或 errAnthropicNativeStreamIdle）。
+	// readErr 是上游流结束的原因（io.EOF、读错误、errAnthropicNativeStreamIdle 或 errAnthropicNativeFirstContentTimeout）。
 	readErr error
 }
 
@@ -80,7 +86,69 @@ func newAnthropicCompatStream(cfg *config.Config, c *gin.Context, resp *http.Res
 }
 
 func (st *anthropicCompatStream) stop() {
+	st.stopFirstContentTimer()
 	st.pump.stop()
+}
+
+// enablePreContentProtection 启用与 /v1/messages 对齐的首内容超时保护，
+// 并切换行泵为 ping/注释免疫的真实事件空闲计时模式。
+func (st *anthropicCompatStream) enablePreContentProtection(timeout time.Duration) {
+	st.firstContentTimeout = timeout
+	st.firstContentDeadline = time.Now().Add(timeout)
+	wait := timeout
+	if wait < 0 {
+		wait = 0
+	}
+	st.firstContentTimer = time.NewTimer(wait)
+	st.pump.enableManualReset()
+}
+
+func (st *anthropicCompatStream) stopFirstContentTimer() {
+	if st.firstContentTimer == nil {
+		return
+	}
+	if !st.firstContentTimer.Stop() {
+		select {
+		case <-st.firstContentTimer.C:
+		default:
+		}
+	}
+	st.firstContentTimer = nil
+}
+
+// markRealContent 标记已收到首个真实内容事件（非 ping/注释/message_start），
+// 停止首内容计时器并刷新真实事件空闲计时器。
+func (st *anthropicCompatStream) markRealContent() {
+	if !st.realContentStarted {
+		st.realContentStarted = true
+		st.stopFirstContentTimer()
+	}
+	st.pump.markActivity()
+}
+
+// checkPreContentOrIdleTimeout 在收到 ping、注释或空行时检查墙钟截止线，
+// 防止上游高频发送 ping 帧绕过 select 中的定时器分支。
+func (st *anthropicCompatStream) checkPreContentOrIdleTimeout() bool {
+	if !st.clientDisconnected && !st.realContentStarted && !st.firstContentDeadline.IsZero() && !time.Now().Before(st.firstContentDeadline) {
+		st.readErr = errAnthropicNativeFirstContentTimeout
+		_ = st.body.Close()
+		logger.L().Warn(st.logPrefix+" stream: first content timeout before real content",
+			zap.String("request_id", st.requestID),
+			zap.Duration("timeout", st.firstContentTimeout),
+		)
+		return true
+	}
+	if (st.clientDisconnected || st.realContentStarted) && st.pump.isManualIdleExpired() {
+		st.readErr = errAnthropicNativeStreamIdle
+		_ = st.body.Close()
+		logger.L().Warn(st.logPrefix+" stream: data interval timeout",
+			zap.String("request_id", st.requestID),
+			zap.Duration("interval", st.pump.interval),
+			zap.Bool("client_disconnected", st.clientDisconnected),
+		)
+		return true
+	}
+	return false
 }
 
 // markClientDisconnected 标记客户端已断开，此后调用方不再向下游写入；读间隔上限
@@ -91,6 +159,7 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 	}
 	st.clientDisconnected = true
 	st.clientGone = nil
+	st.stopFirstContentTimer()
 	st.pump.enableInterval(anthropicCompatDisconnectDrainInterval)
 	logger.L().Info(st.logPrefix+" stream: client disconnected, continuing to drain upstream for billing",
 		zap.String("request_id", st.requestID),
@@ -98,14 +167,15 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 }
 
 // nextLine 返回上游下一行；ok=false 表示上游流已结束，原因记入 readErr。
-// 读间隔超时时关闭 body，解除泵 goroutine 阻塞中的读并释放上游连接。
+// 读间隔或首内容超时时关闭 body，解除泵 goroutine 阻塞中的读并释放上游连接。
 // 上游流结束时请求 ctx 已取消的，按客户端已断开收尾。
 func (st *anthropicCompatStream) nextLine() (string, bool) {
 	for {
-		line, err := st.pump.nextOrClientGone(st.clientGone)
+		line, err := st.pump.nextOrSignals(st.clientGone, st.firstContentTimer)
 		if err == nil {
 			if payload, ok := extractOpenAISSEDataLine(line); ok && strings.TrimSpace(payload) == "[DONE]" {
 				st.sawTerminal = true
+				st.markRealContent()
 			}
 			return line, true
 		}
@@ -118,11 +188,19 @@ func (st *anthropicCompatStream) nextLine() (string, bool) {
 			case <-st.clientGone:
 				st.clientDisconnected = true
 				st.clientGone = nil
+				st.stopFirstContentTimer()
 			default:
 			}
 		}
 		st.readErr = err
 		switch {
+		case errors.Is(err, errAnthropicNativeFirstContentTimeout):
+			_ = st.body.Close()
+			logger.L().Warn(st.logPrefix+" stream: first content timeout before real content",
+				zap.String("request_id", st.requestID),
+				zap.Duration("timeout", st.firstContentTimeout),
+				zap.Bool("client_disconnected", st.clientDisconnected),
+			)
 		case errors.Is(err, errAnthropicNativeStreamIdle):
 			_ = st.body.Close()
 			logger.L().Warn(st.logPrefix+" stream: data interval timeout",
@@ -183,6 +261,12 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 			err:     &sseStreamErrorEventError{RawData: st.upstreamErrPayload},
 			errType: st.upstreamErrType,
 			message: st.upstreamErrMessage,
+		}
+	case errors.Is(st.readErr, errAnthropicNativeFirstContentTimeout):
+		return &anthropicCompatStreamFailure{
+			err:     errAnthropicNativeFirstContentTimeout,
+			errType: "stream_timeout",
+			message: fmt.Sprintf("upstream stream timed out before first content (%s)", st.firstContentTimeout),
 		}
 	case errors.Is(st.readErr, errAnthropicNativeStreamIdle):
 		return &anthropicCompatStreamFailure{

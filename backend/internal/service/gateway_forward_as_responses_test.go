@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/tidwall/gjson"
 	"io"
@@ -814,8 +815,9 @@ func TestForwardAsResponses_ReasoningOnlyCompletionTriggersFailureOrFailover(t *
 		wantFailover       bool
 		wantIncomplete     bool
 	}{
-		{name: "stream_end_turn", stream: true, stopReason: "end_turn", includeMessageStop: true},
-		{name: "stream_truncated_no_message_stop", stream: true, stopReason: "end_turn", includeMessageStop: false},
+		{name: "stream_end_turn_zero_byte_failover", stream: true, stopReason: "end_turn", includeMessageStop: true, wantFailover: true},
+		{name: "stream_refusal_zero_byte_failover", stream: true, stopReason: "refusal", includeMessageStop: true, wantFailover: true},
+		{name: "stream_truncated_no_message_stop_zero_byte_failover", stream: true, stopReason: "end_turn", includeMessageStop: false, wantFailover: true},
 		{name: "buffered_end_turn_failover", stream: false, stopReason: "end_turn", includeMessageStop: true, wantFailover: true},
 		{name: "stream_max_tokens_stays_incomplete", stream: true, stopReason: "max_tokens", includeMessageStop: true, wantIncomplete: true},
 		{name: "buffered_max_tokens_stays_incomplete", stream: false, stopReason: "max_tokens", includeMessageStop: true, wantIncomplete: true},
@@ -861,48 +863,522 @@ func TestForwardAsResponses_ReasoningOnlyCompletionTriggersFailureOrFailover(t *
 				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
 				require.True(t, failoverErr.RequestScopedTransient)
 				require.False(t, failoverErr.RetryableOnSameAccount)
-				require.Empty(t, rec.Body.String(), "buffered failover must not write HTTP 200 body")
+				require.Empty(t, rec.Body.String(), "pre-visible failover must write 0 bytes and never leak orphaned reasoning")
+				require.False(t, c.Writer.Written(), "pre-visible failover must not commit HTTP 200 headers")
 				return
 			}
-
-			// Streaming reasoning-only after response.created already started:
-			// emit response.failed (not response.completed), contiguous sequence numbers,
-			// mark response committed, release sticky session, and preserve observed usage.
-			require.Error(t, err)
-			require.True(t, IsAntigravityCompatCommittedNoContent(err), "committed streaming reasoning-only must allow sticky release")
-			require.NotNil(t, result)
-			require.Equal(t, 155, result.Usage.OutputTokens)
-			require.True(t, IsResponseCommitted(c))
-
-			wire := rec.Body.String()
-			require.NotContains(t, wire, `"type":"response.completed"`)
-			require.Equal(t, 1, strings.Count(wire, "event: response.failed\n"))
-
-			var seqs []int64
-			var createdID string
-			var failedEvt gjson.Result
-			for _, line := range strings.Split(wire, "\n") {
-				if payload, ok := strings.CutPrefix(line, "data: "); ok {
-					parsed := gjson.Parse(payload)
-					seqs = append(seqs, parsed.Get("sequence_number").Int())
-					switch parsed.Get("type").String() {
-					case "response.created":
-						createdID = parsed.Get("response.id").String()
-					case "response.failed":
-						failedEvt = parsed
-					}
-				}
-			}
-			require.True(t, failedEvt.Exists())
-			require.NotEmpty(t, createdID)
-			require.Equal(t, createdID, failedEvt.Get("response.id").String())
-			require.Equal(t, "failed", failedEvt.Get("response.status").String())
-			require.Equal(t, "server_error", failedEvt.Get("response.error.code").String())
-			require.NotEmpty(t, seqs)
-			for i, seq := range seqs {
-				require.Equal(t, int64(i), seq, "sequence_number must stay contiguous")
-			}
 		})
+	}
+}
+
+func TestForwardAsResponses_ReasoningPlusWhitespaceOnlyTextTriggersZeroByteFailover(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_ws_only","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","stop_reason":null,"usage":{"input_tokens":100,"output_tokens":1}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"planning"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"   \n\t"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":1}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := `{"model":"public-model","stream":true,"input":"continue"}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+
+	svc := &GatewayService{
+		cfg: &config.Config{},
+		httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"x-request-id": []string{"rid_ws_only"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}},
+	}
+	account := &Account{ID: 1, Name: "anthropic-relay", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "fixture-key", "model_mapping": map[string]any{"public-model": "gemini-4-neon-cc-format"},
+	}}
+
+	result, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), nil)
+	require.Error(t, err)
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.Empty(t, rec.Body.String())
+	require.False(t, c.Writer.Written())
+}
+
+func TestHandleResponsesStreamingResponse_BuffersReasoningUntilVisibleOutputAndMeasuresFirstTokenMs(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+
+	go func() {
+		defer func() { _ = pw.Close() }()
+		_, _ = io.WriteString(pw, strings.Join([]string{
+			`event: ping`,
+			`data: {"type":"ping"}`,
+			``,
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_buf_ok","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","stop_reason":null,"usage":{"input_tokens":80,"output_tokens":1}}}`,
+			``,
+			`event: ping`,
+			`data: {"type":"ping"}`,
+			``,
+		}, "\n")+"\n")
+		time.Sleep(60 * time.Millisecond)
+		_, _ = io.WriteString(pw, strings.Join([]string{
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-ok"}}`,
+			``,
+			`event: content_block_stop`,
+			`data: {"type":"content_block_stop","index":0}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"final answer"}}`,
+			``,
+			`event: content_block_stop`,
+			`data: {"type":"content_block_stop","index":1}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":35}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+		}, "\n")+"\n")
+	}()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_buf_ok"}},
+		Body:   pr,
+	}
+
+	result, err := (&GatewayService{}).handleResponsesStreamingResponse(resp, c, "gpt-6-astra", "gemini-4-neon-cc-format", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.FirstTokenMs)
+	require.GreaterOrEqual(t, *result.FirstTokenMs, 45, "firstTokenMs must wait for real content, not ping or message_start")
+
+	var types []string
+	var seqs []int64
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if payload, ok := strings.CutPrefix(line, "data: "); ok {
+			parsed := gjson.Parse(payload)
+			types = append(types, parsed.Get("type").String())
+			seqs = append(seqs, parsed.Get("sequence_number").Int())
+		}
+	}
+	require.NotEmpty(t, types)
+	require.Equal(t, "response.created", types[0])
+	require.Equal(t, "response.completed", types[len(types)-1])
+	require.Contains(t, types, "response.reasoning_summary_text.delta")
+	require.Contains(t, types, "response.output_text.delta")
+	for i, seq := range seqs {
+		require.Equal(t, int64(i), seq, "sequence_number must stay contiguous after pre-visible flush")
+	}
+}
+
+func TestForwardAsResponses_PreContentPingOnlyTimeoutFailsOverWithZeroBytes(t *testing.T) {
+	// Not parallel: overrides package-level defaultStreamFirstContentTimeout.
+	origTimeout := defaultStreamFirstContentTimeout
+	defaultStreamFirstContentTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { defaultStreamFirstContentTimeout = origTimeout })
+
+	gin.SetMode(gin.TestMode)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	go func() {
+		_, _ = io.WriteString(pw, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ping_hang\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"gemini-4-neon-cc-format\",\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}\n\n")
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := io.WriteString(pw, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
+				return
+			}
+		}
+	}()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := `{"model":"public-model","stream":true,"input":"hello"}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+
+	repo := &errorPolicyRepoStub{}
+	settings := NewSettingService(&settingRepoStub{values: map[string]string{
+		SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
+	}}, nil)
+	svc := &GatewayService{
+		cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 5}},
+		httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"x-request-id": []string{"rid_ping_hang"}},
+			Body:       pr,
+		}},
+		rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
+	}
+	account := &Account{ID: 8, Name: "anthropic-relay", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "fixture-key", "model_mapping": map[string]any{"public-model": "gemini-4-neon-cc-format"},
+	}}
+
+	start := time.Now()
+	result, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), nil)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Error(t, err)
+	require.Nil(t, result)
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
+	require.Equal(t, GatewayFailureReason("stream_first_content_timeout"), failoverErr.Reason)
+	require.True(t, failoverErr.RebindStickyOnSuccess)
+	require.Empty(t, rec.Body.String(), "must write 0 bytes so gateway handler can seamlessly fail over")
+	require.False(t, c.Writer.Written(), "must not write HTTP 200 headers before real visible content")
+	require.Equal(t, 1, repo.tempCalls, "HandleStreamTimeout must be invoked")
+}
+
+func TestForwardAsResponses_PingDoesNotResetIdleTimeoutDuringBufferedThinking(t *testing.T) {
+	// Not parallel: overrides package-level defaultStreamFirstContentTimeout.
+	origTimeout := defaultStreamFirstContentTimeout
+	defaultStreamFirstContentTimeout = 5 * time.Second
+	t.Cleanup(func() { defaultStreamFirstContentTimeout = origTimeout })
+
+	gin.SetMode(gin.TestMode)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	go func() {
+		_, _ = io.WriteString(pw, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_think_stall","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","usage":{"input_tokens":50,"output_tokens":1}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"initial thought"}}`,
+			``,
+		}, "\n")+"\n")
+		ticker := time.NewTicker(80 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := io.WriteString(pw, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
+				return
+			}
+		}
+	}()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := `{"model":"public-model","stream":true,"input":"hello"}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+
+	repo := &errorPolicyRepoStub{}
+	settings := NewSettingService(&settingRepoStub{values: map[string]string{
+		SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
+	}}, nil)
+	svc := &GatewayService{
+		cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 1}},
+		httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"x-request-id": []string{"rid_think_stall"}},
+			Body:       pr,
+		}},
+		rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
+	}
+	account := &Account{ID: 8, Name: "anthropic-relay", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "fixture-key", "model_mapping": map[string]any{"public-model": "gemini-4-neon-cc-format"},
+	}}
+
+	start := time.Now()
+	result, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), nil)
+	require.Less(t, time.Since(start), 3*time.Second)
+	require.Error(t, err)
+	require.Nil(t, result)
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
+	require.Equal(t, GatewayFailureReason("stream_data_interval_timeout"), failoverErr.Reason)
+	require.True(t, failoverErr.RebindStickyOnSuccess)
+	require.Empty(t, rec.Body.String())
+	require.False(t, c.Writer.Written())
+	require.Equal(t, 1, repo.tempCalls)
+}
+
+func TestHandleResponsesStreamingResponse_ClientDisconnectDuringPreVisibleBufferDrainsUsage(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel before sending batch 2 so clientGone is already closed before any visible text enters the pipe.
+	cancel()
+	go func() {
+		defer func() { _ = pw.Close() }()
+		_, _ = io.WriteString(pw, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_previs_disc","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","usage":{"input_tokens":77,"output_tokens":1}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thinking before client leaves"}}`,
+			``,
+			`event: content_block_stop`,
+			`data: {"type":"content_block_stop","index":0}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"late answer"}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":63}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+		}, "\n")+"\n")
+	}()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+
+	result, err := (&GatewayService{}).handleResponsesStreamingResponse(
+		&http.Response{Header: http.Header{"x-request-id": []string{"rid_previs_disc"}}, Body: pr},
+		c, "gpt-6-astra", "gemini-4-neon-cc-format", nil, time.Now(), apicompat.ResponsesClientToolMapping{},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.True(t, result.ClientDisconnect)
+	require.Equal(t, 77, result.Usage.InputTokens)
+	require.Equal(t, 63, result.Usage.OutputTokens)
+	require.NotContains(t, rec.Body.String(), "response.completed")
+}
+
+func TestForwardAsResponses_FirstContentTimeoutSurvivesBoundaryMessageStart(t *testing.T) {
+	origTimeout := defaultStreamFirstContentTimeout
+	defaultStreamFirstContentTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { defaultStreamFirstContentTimeout = origTimeout })
+
+	gin.SetMode(gin.TestMode)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	go func() {
+		// Wait right around the first-content deadline, then send a lone
+		// message_start data line (no blank line) and stall indefinitely.
+		time.Sleep(50 * time.Millisecond)
+		_, _ = io.WriteString(pw, `data: {"type":"message_start","message":{"id":"msg_boundary","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","usage":{"input_tokens":10,"output_tokens":0}}}`+"\n")
+	}()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := `{"model":"public-model","stream":true,"input":"hello"}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+
+	svc := &GatewayService{
+		cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 5}},
+		httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"x-request-id": []string{"rid_boundary"}},
+			Body:       pr,
+		}},
+	}
+	account := &Account{ID: 8, Name: "anthropic-relay", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "fixture-key", "model_mapping": map[string]any{"public-model": "gemini-4-neon-cc-format"},
+	}}
+
+	start := time.Now()
+	result, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), nil)
+	require.Less(t, time.Since(start), 2*time.Second, "boundary message_start must not permanently disable firstContentTimer")
+	require.Error(t, err)
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
+	require.Equal(t, GatewayFailureReason("stream_first_content_timeout"), failoverErr.Reason)
+	require.Empty(t, rec.Body.String())
+}
+
+func TestForwardAsResponses_PostVisiblePingOnlyIdleTimeoutFailsStreamWithoutFailover(t *testing.T) {
+	origTimeout := defaultStreamFirstContentTimeout
+	defaultStreamFirstContentTimeout = 5 * time.Second
+	t.Cleanup(func() { defaultStreamFirstContentTimeout = origTimeout })
+
+	gin.SetMode(gin.TestMode)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	go func() {
+		_, _ = io.WriteString(pw, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_postvis_ping","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","usage":{"input_tokens":50,"output_tokens":5}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial visible"}}`,
+			``,
+		}, "\n")+"\n")
+		ticker := time.NewTicker(80 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := io.WriteString(pw, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
+				return
+			}
+		}
+	}()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := `{"model":"public-model","stream":true,"input":"hello"}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+
+	repo := &errorPolicyRepoStub{}
+	settings := NewSettingService(&settingRepoStub{values: map[string]string{
+		SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
+	}}, nil)
+	svc := &GatewayService{
+		cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 1}},
+		httpUpstream: &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"x-request-id": []string{"rid_postvis_ping"}},
+			Body:       pr,
+		}},
+		rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
+	}
+	account := &Account{ID: 8, Name: "anthropic-relay", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "fixture-key", "model_mapping": map[string]any{"public-model": "gemini-4-neon-cc-format"},
+	}}
+
+	start := time.Now()
+	result, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), nil)
+	require.Less(t, time.Since(start), 3*time.Second)
+	require.ErrorIs(t, err, errAnthropicNativeStreamIdle)
+	var failoverErr *UpstreamFailoverError
+	require.False(t, errors.As(err, &failoverErr), "committed stream must not return UpstreamFailoverError")
+	require.NotNil(t, result)
+	require.Equal(t, 50, result.Usage.InputTokens)
+	require.Equal(t, 1, repo.tempCalls)
+	require.Contains(t, rec.Body.String(), `"delta":"partial visible"`)
+	require.Contains(t, rec.Body.String(), "event: response.failed\n")
+}
+
+func TestHandleResponsesStreamingResponse_PreVisibleBufferCeilingFallsBackToStreaming(t *testing.T) {
+	origBytes := maxResponsesPreVisibleBufferBytes
+	maxResponsesPreVisibleBufferBytes = 512
+	t.Cleanup(func() { maxResponsesPreVisibleBufferBytes = origBytes })
+
+	gin.SetMode(gin.TestMode)
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_huge_think","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","usage":{"input_tokens":50,"output_tokens":1}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"` + strings.Repeat("a", 600) + `"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ok"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":1}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	result, err := (&GatewayService{}).handleResponsesStreamingResponse(
+		&http.Response{Header: http.Header{"x-request-id": []string{"rid_huge_think"}}, Body: io.NopCloser(strings.NewReader(sse))},
+		c, "gpt-6-astra", "gemini-4-neon-cc-format", nil, time.Now(), apicompat.ResponsesClientToolMapping{},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	var seqs []int64
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if payload, ok := strings.CutPrefix(line, "data: "); ok {
+			seqs = append(seqs, gjson.Parse(payload).Get("sequence_number").Int())
+		}
+	}
+	require.NotEmpty(t, seqs)
+	for i, seq := range seqs {
+		require.Equal(t, int64(i), seq, "sequence_number must remain contiguous after buffer ceiling fallback")
 	}
 }
 

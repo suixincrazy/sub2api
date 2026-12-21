@@ -512,6 +512,15 @@ func shouldRetryAfterSelectionExhausted(failoverErr *service.UpstreamFailoverErr
 	if failoverErr.IsCredentialFailure() || failoverErr.Stage == service.GatewayFailureStageRequestCompatibility {
 		return false
 	}
+	// Stream timeouts already waited a full 120s-180s per account; once every
+	// candidate in the pool has timed out, do not loop the same stalled pool
+	// repeatedly for tens of minutes.
+	switch failoverErr.Reason {
+	case service.GatewayFailureReason("stream_first_content_timeout"),
+		service.GatewayFailureReason("stream_data_interval_timeout"),
+		service.GatewayFailureReason("gemini_stream_first_content_timeout"):
+		return false
+	}
 	if failoverErr.RetryableOnSameAccount || failoverErr.RequestScopedTransient {
 		return true
 	}

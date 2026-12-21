@@ -394,6 +394,7 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	messages = mergeConsecutiveMessages(messages)
 	messages = normalizeAnthropicToolPairing(messages)
 	messages = mergeConsecutiveMessages(messages)
+	messages = stripTrailingThinkingOnlyAssistantMessages(messages)
 
 	var system json.RawMessage
 	if len(systemParts) > 0 {
@@ -883,6 +884,37 @@ func mergeConsecutiveMessages(messages []AnthropicMessage) []AnthropicMessage {
 		last.Content, _ = json.Marshal(combined)
 	}
 	return merged
+}
+
+// stripTrailingThinkingOnlyAssistantMessages removes trailing assistant turns
+// that contain only thinking/redacted_thinking blocks (no visible text or
+// tool_use). Aborted reasoning-only streams can leave an orphaned reasoning
+// item at the end of client history, which causes strict providers (such as
+// Gemini Messages relays) to reject the retry with "Requests ending with a
+// model turn are not supported." Legitimate trailing assistant messages with
+// text or tool_use are preserved untouched.
+func stripTrailingThinkingOnlyAssistantMessages(messages []AnthropicMessage) []AnthropicMessage {
+	for len(messages) > 0 {
+		last := messages[len(messages)-1]
+		if last.Role != "assistant" || !anthropicContentIsThinkingOnly(last.Content) {
+			break
+		}
+		messages = messages[:len(messages)-1]
+	}
+	return messages
+}
+
+func anthropicContentIsThinkingOnly(raw json.RawMessage) bool {
+	blocks := parseContentBlocks(raw)
+	if len(blocks) == 0 {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type != "thinking" && b.Type != "redacted_thinking" {
+			return false
+		}
+	}
+	return true
 }
 
 // parseContentBlocks attempts to parse content as []AnthropicContentBlock.

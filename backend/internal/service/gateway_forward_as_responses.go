@@ -285,8 +285,31 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		switch {
 		case errors.As(handleErr, &sseErr):
 			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, c.Writer.Size() != writerSizeBeforeStream)
-		case errors.Is(handleErr, errAnthropicNativeStreamIdle) && s.rateLimitService != nil:
-			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+		case errors.Is(handleErr, errAnthropicNativeFirstContentTimeout):
+			if messagesBudgetExpired(c) {
+				return nil, messagesTimeout()
+			}
+			if s.rateLimitService != nil && ctx.Err() == nil {
+				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+			}
+			if c.Writer.Size() == writerSizeBeforeStream {
+				return nil, newAnthropicResponsesTimeoutFailoverError(
+					c, account, resp,
+					GatewayFailureReason("stream_first_content_timeout"),
+					"upstream stream timed out before first content",
+				)
+			}
+		case errors.Is(handleErr, errAnthropicNativeStreamIdle):
+			if s.rateLimitService != nil && ctx.Err() == nil {
+				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+			}
+			if c.Writer.Size() == writerSizeBeforeStream {
+				return nil, newAnthropicResponsesTimeoutFailoverError(
+					c, account, resp,
+					GatewayFailureReason("stream_data_interval_timeout"),
+					"upstream stream timed out before visible output",
+				)
+			}
 		}
 	} else {
 		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
@@ -841,14 +864,25 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	writerSizeBeforeStream := c.Writer.Size()
+	headersWritten := false
+	ensureSSEHeaders := func() {
+		if headersWritten {
+			return
+		}
+		headersWritten = true
+		if c.Writer.Written() {
+			return
+		}
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+		c.Writer.WriteHeader(http.StatusOK)
 	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.WriteHeader(http.StatusOK)
 
 	state := apicompat.NewAnthropicEventToResponsesState()
 	state.Model = originalModel
@@ -858,11 +892,15 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	var usage ClaudeUsage
 	var firstTokenMs *int
-	firstChunk := true
-	writerSizeBeforeStream := c.Writer.Size()
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses", requestID)
 	defer stream.stop()
+	firstContentTimeout := defaultStreamFirstContentTimeout
+	if streamInterval := anthropicNativeStreamInterval(s.cfg); streamInterval > 0 && streamInterval < firstContentTimeout {
+		firstContentTimeout = streamInterval
+	}
+	firstContentTimeout = messagesContentWait(c, firstContentTimeout)
+	stream.enablePreContentProtection(firstContentTimeout)
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -883,6 +921,58 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	reasoningOnlyEmpty := false
+	visibleOutputCommitted := false
+	bufferedPreVisible := make([]apicompat.ResponsesStreamEvent, 0, 8)
+	bufferedPreVisibleBytes := 0
+	writeResponsesEvent := func(evt apicompat.ResponsesStreamEvent) (bool, bool) {
+		payload, err := json.Marshal(evt)
+		if err != nil {
+			logger.L().Warn("forward_as_responses stream: failed to marshal event",
+				zap.Error(err),
+				zap.String("request_id", requestID),
+			)
+			return false, true
+		}
+		payload = reverseToolNamesIfPresent(c, payload)
+		payloads, _, err := clientToolRestorer.RestoreEvent(payload)
+		if err != nil {
+			logger.L().Warn("forward_as_responses stream: failed to restore client tools",
+				zap.Error(err),
+				zap.String("request_id", requestID),
+			)
+			return false, true
+		}
+		wrote := false
+		for _, restored := range payloads {
+			ensureSSEHeaders()
+			eventType := gjson.GetBytes(restored, "type").String()
+			if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
+				stream.markClientDisconnected()
+				return wrote, false
+			}
+			wrote = true
+		}
+		return wrote, true
+	}
+
+	flushBufferedPreVisible := func(wrote *bool) bool {
+		visibleOutputCommitted = true
+		for _, buffered := range bufferedPreVisible {
+			w, ok := writeResponsesEvent(buffered)
+			if w {
+				*wrote = true
+			}
+			if !ok {
+				bufferedPreVisible = nil
+				bufferedPreVisibleBytes = 0
+				return false
+			}
+		}
+		bufferedPreVisible = nil
+		bufferedPreVisibleBytes = 0
+		return true
+	}
+
 	emitResponsesEvents := func(events []apicompat.ResponsesStreamEvent) {
 		wrote := false
 		for _, evt := range events {
@@ -893,30 +983,28 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				}
 				break
 			}
-			payload, err := json.Marshal(evt)
-			if err != nil {
-				logger.L().Warn("forward_as_responses stream: failed to marshal event",
-					zap.Error(err),
-					zap.String("request_id", requestID),
-				)
-				continue
-			}
-			payload = reverseToolNamesIfPresent(c, payload)
-			payloads, _, err := clientToolRestorer.RestoreEvent(payload)
-			if err != nil {
-				logger.L().Warn("forward_as_responses stream: failed to restore client tools",
-					zap.Error(err),
-					zap.String("request_id", requestID),
-				)
-				continue
-			}
-			for _, restored := range payloads {
-				eventType := gjson.GetBytes(restored, "type").String()
-				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
-					stream.markClientDisconnected()
+			if !visibleOutputCommitted {
+				if !isVisibleOrTerminalResponsesEvent(evt) {
+					evtSize := estimateResponsesStreamEventBytes(evt)
+					if len(bufferedPreVisible)+1 <= maxResponsesPreVisibleBufferEvents &&
+						bufferedPreVisibleBytes+evtSize <= maxResponsesPreVisibleBufferBytes {
+						bufferedPreVisible = append(bufferedPreVisible, evt)
+						bufferedPreVisibleBytes += evtSize
+						continue
+					}
+					// Buffer ceiling reached on an unusually large reasoning/whitespace
+					// stream: fall back to immediate streaming to bound memory usage.
+				}
+				if !flushBufferedPreVisible(&wrote) {
 					return
 				}
+			}
+			w, ok := writeResponsesEvent(evt)
+			if w {
 				wrote = true
+			}
+			if !ok {
+				return
 			}
 		}
 		if wrote {
@@ -926,12 +1014,6 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
-		if firstChunk {
-			firstChunk = false
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
-		}
-
 		// Extract usage from message_delta
 		if event.Type == "message_delta" && event.Usage != nil {
 			mergeAnthropicUsage(&usage, *event.Usage)
@@ -939,6 +1021,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		// Also capture usage from message_start
 		if event.Type == "message_start" && event.Message != nil {
 			mergeAnthropicUsage(&usage, event.Message.Usage)
+		}
+		if event.Type != "message_start" && event.Type != "ping" {
+			stream.markRealContent()
+			if firstTokenMs == nil {
+				ms := int(time.Since(startTime).Milliseconds())
+				firstTokenMs = &ms
+			}
 		}
 		if stream.clientDisconnected {
 			return
@@ -958,9 +1047,23 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	finalizeStream := func() (*ForwardResult, error) {
 		if failure := stream.failure(); failure != nil {
 			if isGeminiModelTurnError(mappedModel, stream.upstreamErrMessage) {
+				if !visibleOutputCommitted {
+					state.SequenceNumber = 0
+				}
 				return nil, writeGeminiModelTurnError(c, originalModel, state, clientToolRestorer)
 			}
+			// Pre-content / pre-visible timeouts with 0 bytes written to the client
+			// return cleanly without writing SSE headers or a failure frame so
+			// ForwardAsResponses can convert them into 0-byte 504 failover errors.
+			if c.Writer.Size() == writerSizeBeforeStream &&
+				(errors.Is(failure.err, errAnthropicNativeFirstContentTimeout) || errors.Is(failure.err, errAnthropicNativeStreamIdle)) {
+				return nil, failure.err
+			}
 			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
+				ensureSSEHeaders()
+				if !visibleOutputCommitted {
+					state.SequenceNumber = 0
+				}
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
 			})
 		}
@@ -983,6 +1086,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				clientOutputStarted: clientOutputStarted,
 			}
 			if clientOutputStarted {
+				ensureSSEHeaders()
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, &anthropicCompatStreamFailure{
 					err:     reasoningErr,
 					errType: "server_error",
@@ -1000,6 +1104,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// Read Anthropic SSE events
+	consecutiveNonDataLines := 0
 	for {
 		line, ok := stream.nextLine()
 		if !ok {
@@ -1007,8 +1112,24 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		payload, ok := parseAnthropicSSEField(line, "data")
 		if !ok || payload == "" {
+			trimmed := strings.TrimSpace(line)
+			isPingOrComment := strings.HasPrefix(trimmed, ":")
+			if !isPingOrComment {
+				if eventName, ok := parseAnthropicSSEField(line, "event"); ok && strings.EqualFold(strings.TrimSpace(eventName), "ping") {
+					isPingOrComment = true
+				}
+			}
+			consecutiveNonDataLines++
+			// Only check wall-clock timeouts on explicit ping/comment lines or
+			// sustained blank/non-data floods, so a leading blank line or
+			// "event: content_block_delta" before an already-buffered "data:" line
+			// preserves the pump's 10ms boundary grace.
+			if (isPingOrComment || consecutiveNonDataLines > 4) && stream.checkPreContentOrIdleTimeout() {
+				break
+			}
 			continue
 		}
+		consecutiveNonDataLines = 0
 		if payload == "[DONE]" {
 			break
 		}
@@ -1020,6 +1141,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		} else {
 			n = toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
 		}
+		timedOut := false
 		for _, payload := range restored[:n] {
 			var event apicompat.AnthropicStreamEvent
 			if err := json.Unmarshal(payload, &event); err != nil {
@@ -1028,6 +1150,18 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 					zap.String("request_id", requestID),
 					zap.String("event_type", event.Type),
 				)
+				if stream.checkPreContentOrIdleTimeout() {
+					timedOut = true
+					break
+				}
+				continue
+			}
+
+			if event.Type == "ping" {
+				if stream.checkPreContentOrIdleTimeout() {
+					timedOut = true
+					break
+				}
 				continue
 			}
 
@@ -1037,16 +1171,17 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				break
 			}
 			if event.Type == "message_stop" {
-				flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+				flushToolNameCarry(c, state.CreatedSent || c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
 			}
 			processEvent(&event)
 		}
-		if stream.upstreamErrType != "" {
+		if stream.upstreamErrType != "" || timedOut {
 			break
 		}
 	}
 
-	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+	shouldFlushCarry := c.Writer.Size() != writerSizeBeforeStream || (stream.failure() == nil && state.CreatedSent)
+	flushToolNameCarry(c, shouldFlushCarry, toolNameRestorer, processEvent)
 	return finalizeStream()
 }
 
@@ -1150,6 +1285,110 @@ func newAnthropicResponsesReasoningOnlyFailoverError(c *gin.Context, account *Ac
 		ResponseBody:           body,
 		ResponseHeaders:        headers,
 		RequestScopedTransient: true,
+	}
+}
+
+var (
+	maxResponsesPreVisibleBufferBytes  = 4 * 1024 * 1024
+	maxResponsesPreVisibleBufferEvents = 16384
+)
+
+func estimateResponsesStreamEventBytes(evt apicompat.ResponsesStreamEvent) int {
+	size := 256 + len(evt.Type) + len(evt.Delta) + len(evt.Text) + len(evt.Arguments)
+	if evt.Item != nil {
+		size += len(evt.Item.EncryptedContent) + len(evt.Item.Arguments) + len(evt.Item.Input)
+		for _, s := range evt.Item.Summary {
+			size += len(s.Text)
+		}
+		for _, p := range evt.Item.Content {
+			size += len(p.Text) + len(p.Refusal)
+		}
+	}
+	if evt.Part != nil {
+		size += len(evt.Part.Text) + len(evt.Part.Refusal)
+	}
+	return size
+}
+
+// isVisibleOrTerminalResponsesEvent reports whether a Responses SSE event
+// represents concrete visible output (non-whitespace text/refusal, tool call,
+// web search, etc.) or a non-reasoning-only terminal frame that should flush
+// buffered pre-visible events (response.created, reasoning items) to the client.
+func isVisibleOrTerminalResponsesEvent(evt apicompat.ResponsesStreamEvent) bool {
+	switch evt.Type {
+	case "response.created",
+		"response.in_progress",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.added",
+		"response.reasoning_summary_part.done",
+		"response.content_part.added":
+		return false
+	case "response.output_item.added":
+		if evt.Item == nil {
+			return false
+		}
+		itemType := strings.TrimSpace(evt.Item.Type)
+		return itemType != "" && itemType != "reasoning" && itemType != "message"
+	case "response.output_text.delta", "response.refusal.delta":
+		return strings.TrimSpace(evt.Delta) != ""
+	case "response.output_text.done":
+		return strings.TrimSpace(evt.Text) != ""
+	case "response.content_part.done":
+		if evt.Part == nil {
+			return false
+		}
+		return strings.TrimSpace(evt.Part.Text) != "" || strings.TrimSpace(evt.Part.Refusal) != ""
+	case "response.output_item.done":
+		return evt.Item != nil && apicompat.ResponsesOutputsHaveVisibleProduct([]apicompat.ResponsesOutput{*evt.Item})
+	default:
+		return true
+	}
+}
+
+func newAnthropicResponsesTimeoutFailoverError(c *gin.Context, account *Account, resp *http.Response, reason GatewayFailureReason, message string) *UpstreamFailoverError {
+	accountID := int64(0)
+	accountName := ""
+	platform := PlatformAnthropic
+	if account != nil {
+		accountID = account.ID
+		accountName = account.Name
+		platform = account.Platform
+	}
+	upstreamRequestID := ""
+	if resp != nil {
+		upstreamRequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
+	}
+	setOpsUpstreamError(c, http.StatusGatewayTimeout, message, "")
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           platform,
+		AccountID:          accountID,
+		AccountName:        accountName,
+		UpstreamStatusCode: http.StatusGatewayTimeout,
+		UpstreamRequestID:  upstreamRequestID,
+		Kind:               "failover",
+		Message:            message,
+	})
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    "server_error",
+			"code":    string(reason),
+			"message": message,
+		},
+	})
+	headers := http.Header{}
+	if upstreamRequestID != "" {
+		headers.Set("x-request-id", upstreamRequestID)
+	}
+	return &UpstreamFailoverError{
+		StatusCode:            http.StatusGatewayTimeout,
+		Stage:                 GatewayFailureStageInference,
+		Reason:                reason,
+		RebindStickyOnSuccess: true,
+		ResponseBody:          body,
+		ResponseHeaders:       headers,
 	}
 }
 

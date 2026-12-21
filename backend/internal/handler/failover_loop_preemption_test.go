@@ -137,3 +137,26 @@ func TestHandleFailoverError_SensitiveWords500SkipsStickyRetryAndKeepsPlatform(t
 	require.Equal(t, 1, fs.SwitchCount)
 	require.Empty(t, mock.calls)
 }
+
+func TestHandleSelectionExhausted_StreamTimeoutDoesNotLoopPool(t *testing.T) {
+	for _, reason := range []string{
+		"stream_first_content_timeout",
+		"stream_data_interval_timeout",
+		"gemini_stream_first_content_timeout",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			fs := NewFailoverState(10, false)
+			fs.LastFailoverErr = &service.UpstreamFailoverError{
+				StatusCode:            http.StatusGatewayTimeout,
+				Stage:                 service.GatewayFailureStageInference,
+				Reason:                service.GatewayFailureReason(reason),
+				RebindStickyOnSuccess: true,
+			}
+			fs.FailedAccountIDs[8] = struct{}{}
+			fs.SwitchCount = 1
+
+			action := fs.HandleSelectionExhausted(context.Background())
+			require.Equal(t, FailoverExhausted, action, "stream timeout must not repeatedly retry the same stalled pool")
+		})
+	}
+}

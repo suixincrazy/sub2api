@@ -221,3 +221,83 @@ func TestAnthropicContentIsOnlyBlankText(t *testing.T) {
 		require.Equal(t, tc.want, anthropicContentIsOnlyBlankText(json.RawMessage(tc.raw)), "raw=%q", tc.raw)
 	}
 }
+
+func TestResponsesToAnthropic_TrailingSignedReasoningOnlyAssistantIsStripped(t *testing.T) {
+	envelope := encodeAnthropicThinking(AnthropicContentBlock{
+		Type:      "thinking",
+		Thinking:  "aborted reasoning before refusal",
+		Signature: "sig-gemini-opaque",
+	}, "gemini-4-neon-cc-format")
+	require.NotEmpty(t, envelope)
+
+	reqJSON := `{
+		"model": "gemini-4-neon-cc-format",
+		"input": [
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"run tests"}]},
+			{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"aborted"}],"encrypted_content":` + string(mustMarshal(t, envelope)) + `}
+		]
+	}`
+	var req ResponsesRequest
+	require.NoError(t, json.Unmarshal([]byte(reqJSON), &req))
+	out, err := ResponsesToAnthropicRequest(&req)
+	require.NoError(t, err)
+	requireAnthropicMessagesAreSendable(t, out.Messages)
+	require.Len(t, out.Messages, 1, "trailing orphaned thinking-only assistant turn must be stripped")
+	require.Equal(t, "user", out.Messages[0].Role)
+}
+
+func TestResponsesToAnthropic_TrailingAssistantWithTextOrToolUseIsPreserved(t *testing.T) {
+	envelope := encodeAnthropicThinking(AnthropicContentBlock{
+		Type:      "thinking",
+		Thinking:  "reasoning followed by answer",
+		Signature: "sig-gemini-opaque",
+	}, "gemini-4-neon-cc-format")
+	require.NotEmpty(t, envelope)
+
+	t.Run("thinking_plus_text_preserved", func(t *testing.T) {
+		reqJSON := `{
+			"model": "gemini-4-neon-cc-format",
+			"input": [
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
+				{"type":"reasoning","id":"rs_1","encrypted_content":` + string(mustMarshal(t, envelope)) + `},
+				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"world"}]}
+			]
+		}`
+		var req ResponsesRequest
+		require.NoError(t, json.Unmarshal([]byte(reqJSON), &req))
+		out, err := ResponsesToAnthropicRequest(&req)
+		require.NoError(t, err)
+		require.Len(t, out.Messages, 2)
+		require.Equal(t, "assistant", out.Messages[1].Role)
+		blocks := parseContentBlocks(out.Messages[1].Content)
+		require.Len(t, blocks, 2)
+		require.Equal(t, "thinking", blocks[0].Type)
+		require.Equal(t, "text", blocks[1].Type)
+	})
+
+	t.Run("mid_conversation_signed_thinking_with_tool_call_preserved", func(t *testing.T) {
+		reqJSON := `{
+			"model": "gemini-4-neon-cc-format",
+			"input": [
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"check status"}]},
+				{"type":"reasoning","id":"rs_1","encrypted_content":` + string(mustMarshal(t, envelope)) + `},
+				{"type":"function_call","id":"fc_1","call_id":"call_1","name":"shell","arguments":"{\"cmd\":\"pwd\"}"},
+				{"type":"function_call_output","call_id":"call_1","output":"/tmp"},
+				{"type":"reasoning","id":"rs_orphan","encrypted_content":` + string(mustMarshal(t, envelope)) + `}
+			]
+		}`
+		var req ResponsesRequest
+		require.NoError(t, json.Unmarshal([]byte(reqJSON), &req))
+		out, err := ResponsesToAnthropicRequest(&req)
+		require.NoError(t, err)
+		requireAnthropicMessagesAreSendable(t, out.Messages)
+		require.Len(t, out.Messages, 3)
+		require.Equal(t, "user", out.Messages[0].Role)
+		require.Equal(t, "assistant", out.Messages[1].Role)
+		require.Equal(t, "user", out.Messages[2].Role)
+		assistantBlocks := parseContentBlocks(out.Messages[1].Content)
+		require.Len(t, assistantBlocks, 2)
+		require.Equal(t, "thinking", assistantBlocks[0].Type)
+		require.Equal(t, "tool_use", assistantBlocks[1].Type)
+	})
+}

@@ -161,6 +161,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
+	if reqStream {
+		service.SetMessagesFirstContentDeadline(c, requestStart)
+	}
 
 	// 非流式：客户端断开后继续等上游跑完并计费，期间保持并发名额（见 prepareNonStreamDisconnectDrain）
 	slotCtx, nonStreamDrain, cleanupNonStreamDrain := h.prepareNonStreamDisconnectDrain(c, reqLog, reqStream)
@@ -248,6 +251,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
 	}
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
+	var attemptedAccountIDs []int64
 	schedAPIKey := apiKey
 	schedChannelMapping := channelMapping
 	schedReqModel := reqModel
@@ -354,6 +358,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+		attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
 
 		// 未配置 Gemini 兼容服务时，池请求整平台屏蔽 gemini 后重选，候选只剩 gemini 时终止，
 		// 避免 Gemini 凭据误入 generic Anthropic 链。
@@ -660,7 +665,22 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 
-		// 6. Record usage
+		// 6. Rebind sticky session after failover when requested, then record usage
+		if fs.RebindStickyOnSuccess && selectionSessionHash != "" {
+			failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs))
+			for _, attemptedID := range attemptedAccountIDs {
+				if attemptedID != account.ID {
+					failedOverAccountIDs = append(failedOverAccountIDs, attemptedID)
+				}
+			}
+			if len(failedOverAccountIDs) > 0 {
+				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(requestCtx), 5*time.Second)
+				if bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID, failedOverAccountIDs); bindErr != nil {
+					reqLog.Warn("gateway.responses.rebind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
+				}
+				cancelBind()
+			}
+		}
 		if delegatedResult != nil {
 			submitDelegatedUsage()
 		} else {

@@ -27,6 +27,9 @@ import (
 // errAnthropicNativeStreamIdle 表示上游流读间隔超时（见上方文件注释）。
 var errAnthropicNativeStreamIdle = errors.New("stream data interval timeout")
 
+// errAnthropicNativeFirstContentTimeout 表示上游在首个真实内容事件到来前超时。
+var errAnthropicNativeFirstContentTimeout = errors.New("stream first content timeout")
+
 // errAnthropicNativeClientGone 表示等待上游数据期间客户端已离开；泵状态不变，
 // 调用方可继续读取。
 var errAnthropicNativeClientGone = errors.New("client gone")
@@ -41,11 +44,13 @@ type anthropicNativeLineEvent struct {
 // anthropicNativeLinePump 以独立 goroutine 泵送 scanner 的行，并对逐行到达
 // 间隔施加 interval 上限（<=0 表示禁用，可经 enableInterval 启用）。
 type anthropicNativeLinePump struct {
-	events      chan anthropicNativeLineEvent
-	done        chan struct{}
-	timer       *time.Timer
-	interval    time.Duration
-	queueBudget *sseQueueBudget
+	events       chan anthropicNativeLineEvent
+	done         chan struct{}
+	timer        *time.Timer
+	interval     time.Duration
+	queueBudget  *sseQueueBudget
+	manualReset  bool
+	lastActivity time.Time
 }
 
 // newAnthropicNativeLinePump 启动泵 goroutine；调用方 defer pump.stop()。
@@ -55,10 +60,11 @@ func newAnthropicNativeLinePump(scanner *bufio.Scanner, interval time.Duration, 
 		cfg = configs[0]
 	}
 	p := &anthropicNativeLinePump{
-		events:      make(chan anthropicNativeLineEvent, 16),
-		done:        make(chan struct{}),
-		interval:    interval,
-		queueBudget: newSSEQueueBudget(cfg),
+		events:       make(chan anthropicNativeLineEvent, 16),
+		done:         make(chan struct{}),
+		interval:     interval,
+		queueBudget:  newSSEQueueBudget(cfg),
+		lastActivity: time.Now(),
 	}
 	if interval > 0 {
 		p.timer = time.NewTimer(interval)
@@ -96,22 +102,54 @@ func (p *anthropicNativeLinePump) next() (string, error) {
 // nextOrClientGone 与 next 相同，另在等待期间 clientGone 关闭时返回
 // errAnthropicNativeClientGone。clientGone 为 nil 时不监听。
 func (p *anthropicNativeLinePump) nextOrClientGone(clientGone <-chan struct{}) (string, error) {
-	var timeoutCh <-chan time.Time
-	if p.timer != nil {
-		timeoutCh = p.timer.C
-	}
-	select {
-	case ev, ok := <-p.events:
-		return p.deliver(ev, ok)
-	case <-timeoutCh:
+	return p.nextOrSignals(clientGone, nil)
+}
+
+// nextOrSignals 与 nextOrClientGone 相同，另支持在首内容阶段监听 firstContentTimer；
+// firstContentTimer 非 nil 时仅以首内容超时为准，避免与 streamInterval 竞态。
+// 边界命中 firstContentTimer 时若 p.events 已有缓冲行，先以 10ms 宽限重装计时器再交付该行，
+// 防止单发计时器被消耗后遇到 message_start/畸形行导致后续永久挂起。
+func (p *anthropicNativeLinePump) nextOrSignals(clientGone <-chan struct{}, firstContentTimer *time.Timer) (string, error) {
+	for {
+		var firstContentCh <-chan time.Time
+		var timeoutCh <-chan time.Time
+		if firstContentTimer != nil {
+			firstContentCh = firstContentTimer.C
+		} else if p.timer != nil {
+			timeoutCh = p.timer.C
+		}
 		select {
 		case ev, ok := <-p.events:
 			return p.deliver(ev, ok)
-		default:
-			return "", errAnthropicNativeStreamIdle
+		case <-firstContentCh:
+			select {
+			case ev, ok := <-p.events:
+				firstContentTimer.Reset(10 * time.Millisecond)
+				return p.deliver(ev, ok)
+			default:
+				return "", errAnthropicNativeFirstContentTimeout
+			}
+		case <-timeoutCh:
+			if p.manualReset {
+				if remaining := p.interval - time.Since(p.lastActivity); remaining > 0 {
+					p.timer.Reset(remaining)
+					continue
+				}
+			}
+			select {
+			case ev, ok := <-p.events:
+				if p.manualReset && p.timer != nil {
+					// Boundary grace so a 2-line real event (event: + data:) already in the buffer
+					// can complete; if it was a ping, the timer fires again shortly.
+					p.timer.Reset(10 * time.Millisecond)
+				}
+				return p.deliver(ev, ok)
+			default:
+				return "", errAnthropicNativeStreamIdle
+			}
+		case <-clientGone:
+			return "", errAnthropicNativeClientGone
 		}
-	case <-clientGone:
-		return "", errAnthropicNativeClientGone
 	}
 }
 
@@ -123,8 +161,28 @@ func (p *anthropicNativeLinePump) deliver(ev anthropicNativeLineEvent, ok bool) 
 	if p.queueBudget != nil {
 		p.queueBudget.release(len(ev.line))
 	}
-	p.resetTimer()
+	if !p.manualReset {
+		p.resetTimer()
+	}
 	return ev.line, ev.err
+}
+
+// enableManualReset 切换为由调用方在收到真实非 ping 事件时显式调用 markActivity
+// 重置空闲计时器，防止上游持续发送 ping/注释帧续命。
+func (p *anthropicNativeLinePump) enableManualReset() {
+	p.manualReset = true
+	p.lastActivity = time.Now()
+}
+
+// markActivity 在 manualReset 模式下记录真实事件到达并重置读间隔计时器。
+func (p *anthropicNativeLinePump) markActivity() {
+	p.lastActivity = time.Now()
+	p.resetTimer()
+}
+
+// isManualIdleExpired 返回 manualReset 模式下自上次真实事件以来是否已超过读间隔上限。
+func (p *anthropicNativeLinePump) isManualIdleExpired() bool {
+	return p.manualReset && p.timer != nil && p.interval > 0 && time.Since(p.lastActivity) >= p.interval
 }
 
 // enableInterval 在读间隔上限未启用时以 interval 启用，计时从调用时起算；
@@ -134,6 +192,7 @@ func (p *anthropicNativeLinePump) enableInterval(interval time.Duration) {
 		return
 	}
 	p.interval = interval
+	p.lastActivity = time.Now()
 	p.timer = time.NewTimer(interval)
 }
 
