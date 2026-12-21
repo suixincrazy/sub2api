@@ -178,6 +178,18 @@ type sseTransportFailureReader struct{ err error }
 
 func (r sseTransportFailureReader) Read([]byte) (int, error) { return 0, r.err }
 
+// A success fixture needs real content: usage alone is not a completed reply.
+const anthropicBillingTextSSE = `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`
+
 func TestAnthropicCompatTransportFailureNeverFinalizesSuccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: 1 << 20, SSEEventMaxLines: 4, SSEQueueMaxBytes: 128}}
@@ -243,7 +255,9 @@ func TestAnthropicCompatTransportFailureNeverFinalizesSuccess(t *testing.T) {
 				case "cancel":
 					tail = sseTransportFailureReader{context.Canceled}
 				default:
-					tail = strings.NewReader("")
+					// Interrupted after real content: preserve usage and report the
+					// terminal error. Metadata-only EOF is tested by the bridge.
+					tail = strings.NewReader(anthropicBillingTextSSE)
 				}
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)

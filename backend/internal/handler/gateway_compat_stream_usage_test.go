@@ -187,12 +187,19 @@ func TestGatewayCompatibilityHandlers_IdleBeforeAnyEventWritesStreamError(t *tes
 			run := runCompatStreamUsageHandler(t, endpoint, "", false)
 
 			require.Equal(t, 1, run.upstream.calls)
-			require.Equal(t, http.StatusOK, run.rec.Code)
-			require.Equal(t, "text/event-stream", run.rec.Header().Get("Content-Type"))
 			out := run.rec.Body.String()
-			require.Equal(t, 1, strings.Count(out, failureMarker), "exactly one terminal event")
-			require.NotContains(t, out, `data: {"type":"error"`, "the handler must not append a fallback frame")
-			require.Contains(t, out, "stream_timeout")
+			if endpoint == "responses" {
+				require.Equal(t, http.StatusGatewayTimeout, run.rec.Code)
+				require.Contains(t, run.rec.Header().Get("Content-Type"), "application/json")
+				require.Contains(t, out, "server_error")
+				require.NotContains(t, out, failureMarker)
+			} else {
+				require.Equal(t, http.StatusOK, run.rec.Code)
+				require.Equal(t, "text/event-stream", run.rec.Header().Get("Content-Type"))
+				require.Equal(t, 1, strings.Count(out, failureMarker), "exactly one terminal event")
+				require.NotContains(t, out, `data: {"type":"error"`, "the handler must not append a fallback frame")
+				require.Contains(t, out, "stream_timeout")
+			}
 			require.NotContains(t, out, successMarker)
 
 			run.billingRepo.mu.Lock()

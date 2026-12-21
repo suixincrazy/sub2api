@@ -161,9 +161,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
-	if reqStream {
-		service.SetMessagesFirstContentDeadline(c, requestStart)
-	}
+	service.SetResponsesFirstContentDeadline(c, requestStart)
 
 	// 非流式：客户端断开后继续等上游跑完并计费，期间保持并发名额（见 prepareNonStreamDisconnectDrain）
 	slotCtx, nonStreamDrain, cleanupNonStreamDrain := h.prepareNonStreamDisconnectDrain(c, reqLog, reqStream)
@@ -477,7 +475,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		accountReleaseFunc = wrapReleaseOnDone(slotCtx, accountReleaseFunc)
 
 		// 5. Forward request
-		writerSizeBeforeForward := c.Writer.Size()
+		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		// 渠道模型映射只作用于本次账号尝试：池请求按选中平台的渠道映射（attempt
 		// 策略产出，platform-scoped）派生，非池保持请求级映射语义不变。
 		attemptChannelMapping := schedChannelMapping
@@ -557,6 +555,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			result, err = h.gatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
 		}
 		nonStreamDrain.noteForward(account, result, err)
+		if reqStream && service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+			streamStarted = true
+		}
 
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -641,7 +642,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				// Can't failover if streaming content already sent
-				if c.Writer.Size() != writerSizeBeforeForward {
+				if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
 					return
 				}
@@ -716,6 +717,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 // responsesErrorResponse writes an error in OpenAI Responses API format.
 func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code, message string) {
+	if service.StopOpenAICompactSSEKeepaliveCommitted(c) || gatewayStreamHasOnlyHeartbeats(c) {
+		service.MarkOpsStreamError(c, code, message, status)
+		writeResponsesFailedSSE(c, code, "", message)
+		return
+	}
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"code":    code,
@@ -745,6 +751,10 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 	} else if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
 		service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
 		status, code, message = http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage()
+	} else if lastErr != nil && lastErr.Reason == service.GatewayFailureReasonResponsesEmpty {
+		message = "Upstream returned no visible text or tool call"
+	} else if lastErr != nil && lastErr.Reason == "messages_first_content_deadline" {
+		message = "Timed out waiting for upstream text or a tool call"
 	} else if lastErr != nil && statusCode == http.StatusTooManyRequests {
 		status, code, message = http.StatusTooManyRequests, "rate_limit_error", "All available accounts are currently rate-limited. Please retry later."
 	}
@@ -754,7 +764,7 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		// official terminal bytes exist, preserve them without appending a second
 		// generic response.failed.
 		service.MarkOpsStreamError(c, code, message, status)
-		if c != nil && c.Writer != nil && (c.Writer.Size() <= 0 || gatewayStreamHasOnlyHeartbeats(c)) {
+		if c != nil && c.Writer != nil && (service.OpenAICompactKeepaliveAdjustedWrittenSize(c) <= 0 || gatewayStreamHasOnlyHeartbeats(c)) {
 			writeResponsesFailedSSE(c, code, "", message)
 		}
 		return

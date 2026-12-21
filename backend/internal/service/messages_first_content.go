@@ -25,6 +25,16 @@ func SetMessagesFirstContentDeadline(c *gin.Context, started time.Time) {
 	c.Set(messagesFirstContentDeadlineKey, started.Add(timeout-min(timeout/10, 5*time.Second)))
 }
 
+// SetResponsesFirstContentDeadline shares one budget across scheduling, headers
+// and all Messages attempts. Clients can ask for a shorter timeout.
+func SetResponsesFirstContentDeadline(c *gin.Context, started time.Time) {
+	SetMessagesFirstContentDeadline(c, started)
+	end := started.Add(defaultStreamFirstContentTimeout)
+	if client := c.GetTime(messagesFirstContentDeadlineKey); client.IsZero() || client.After(end) {
+		c.Set(messagesFirstContentDeadlineKey, end)
+	}
+}
+
 func messagesContentWait(c *gin.Context, limit time.Duration) time.Duration {
 	if c != nil {
 		if end := c.GetTime(messagesFirstContentDeadlineKey); !end.IsZero() {

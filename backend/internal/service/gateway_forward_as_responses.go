@@ -48,6 +48,9 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
 	startTime := time.Now()
+	if messagesBudgetExpired(c) {
+		return nil, messagesTimeout()
+	}
 	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
 		return nil, err
 	}
@@ -154,7 +157,19 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	// 7. Enforce cache_control block limit
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
-	resp, forwardedBody, err := s.sendResponsesAsMessages(ctx, c, account, anthropicBody, originalModel, mappedModel, shouldMimicClaudeCode)
+	// Long header waits and buffered thinking can outlive downstream idle
+	// limits. Comments keep the connection alive without committing a response
+	// item or preventing an account change.
+	if clientStream && s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
+		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+		defer stop()
+	}
+	// Detach before arming the header deadline, including the signature retry.
+	upstreamCtx, release := detachStreamUpstreamContext(ctx, true)
+	defer release()
+	upstreamCtx, stopWatch, cancel := messagesHeaderWatch(upstreamCtx, c)
+	defer cancel()
+	resp, forwardedBody, err := s.sendResponsesAsMessages(upstreamCtx, c, account, anthropicBody, originalModel, mappedModel, shouldMimicClaudeCode)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +181,7 @@ func (s *GatewayService) forwardAsResponsesOnce(
 			if marshalErr != nil {
 				return nil, fmt.Errorf("marshal recovered Messages history: %w", marshalErr)
 			}
-			resp, forwardedBody, err = s.sendResponsesAsMessages(ctx, c, account, enforceCacheControlLimit(recovered), originalModel, mappedModel, false)
+			resp, forwardedBody, err = s.sendResponsesAsMessages(upstreamCtx, c, account, enforceCacheControlLimit(recovered), originalModel, mappedModel, false)
 			if err != nil {
 				return nil, err
 			}
@@ -280,14 +295,20 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	} else if isJSONMediaType(resp.Header.Get("Content-Type")) {
 		// Some Messages relays ignore stream=true and return a complete message.
 		if err := s.normalizeResponsesMessageBody(c, resp); err != nil {
+			if messagesBudgetExpired(c) {
+				return nil, messagesTimeout()
+			}
 			return nil, err
 		}
 	}
 
+	if !stopWatch() || messagesBudgetExpired(c) {
+		return nil, messagesTimeout()
+	}
 	var result *ForwardResult
 	var handleErr error
 	if clientStream {
-		writerSizeBeforeStream := c.Writer.Size()
+		writerSizeBeforeStream := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
 		var sseErr *sseStreamErrorEventError
 		switch {
@@ -307,20 +328,20 @@ func (s *GatewayService) forwardAsResponsesOnce(
 					msg = "Request blocked by upstream safeguards"
 				}
 				setOpsUpstreamError(c, http.StatusBadRequest, msg, truncateString(sseErr.RawData, 2048))
-				if c.Writer.Size() == writerSizeBeforeStream {
+				if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
 					writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", msg)
 				}
 				return result, fmt.Errorf("claude safeguard: %s", msg)
 			}
-			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, c.Writer.Size() != writerSizeBeforeStream)
+			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream)
 		case errors.Is(handleErr, errAnthropicNativeFirstContentTimeout):
-			if messagesBudgetExpired(c) {
+			if messagesBudgetExpired(c) && OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
 				return nil, messagesTimeout()
 			}
 			if s.rateLimitService != nil && ctx.Err() == nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 			}
-			if c.Writer.Size() == writerSizeBeforeStream {
+			if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
 				return nil, newAnthropicResponsesTimeoutFailoverError(
 					c, account, resp,
 					GatewayFailureReason("stream_first_content_timeout"),
@@ -331,7 +352,7 @@ func (s *GatewayService) forwardAsResponsesOnce(
 			if s.rateLimitService != nil && ctx.Err() == nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 			}
-			if c.Writer.Size() == writerSizeBeforeStream {
+			if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
 				return nil, newAnthropicResponsesTimeoutFailoverError(
 					c, account, resp,
 					GatewayFailureReason("stream_data_interval_timeout"),
@@ -343,22 +364,29 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
 	}
 
-	var reasoningOnlyErr *anthropicResponsesReasoningOnlyError
-	if errors.As(handleErr, &reasoningOnlyErr) {
-		logger.L().Warn("forward_as_responses: upstream completed with reasoning only and no visible output",
+	var emptyErr *anthropicResponsesEmptyError
+	if errors.As(handleErr, &emptyErr) {
+		logger.L().Warn("forward_as_responses: upstream completed without visible text or a tool call",
 			zap.Int64("account_id", account.ID),
 			zap.String("original_model", originalModel),
 			zap.String("mapped_model", mappedModel),
-			zap.String("request_id", reasoningOnlyErr.requestID),
-			zap.String("stop_reason", reasoningOnlyErr.stopReason),
-			zap.Int("output_tokens", reasoningOnlyErr.outputTokens),
-			zap.Int("reasoning_tokens", reasoningOnlyErr.reasoningTokens),
-			zap.Int("output_items", reasoningOnlyErr.outputItems),
+			zap.String("request_id", emptyErr.requestID),
+			zap.String("stop_reason", emptyErr.stopReason),
+			zap.Int("output_tokens", emptyErr.outputTokens),
+			zap.Int("reasoning_tokens", emptyErr.reasoningTokens),
+			zap.Int("output_items", emptyErr.outputItems),
 			zap.Bool("client_stream", clientStream),
-			zap.Bool("client_output_started", reasoningOnlyErr.clientOutputStarted),
+			zap.Bool("client_output_started", emptyErr.clientOutputStarted),
 		)
-		if !reasoningOnlyErr.clientOutputStarted {
-			return nil, newAnthropicResponsesReasoningOnlyFailoverError(c, account, reasoningOnlyErr.requestID, reasoningOnlyErr.stopReason)
+		if !emptyErr.clientOutputStarted {
+			mark := GetOpsCyberPolicy(c)
+			if emptyErr.stopReason == "refusal" || (mark != nil && mark.Code == "refusal") {
+				const message = "Upstream declined the request (stop_reason=refusal)"
+				setOpsUpstreamError(c, http.StatusBadRequest, message, "")
+				writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", message)
+				return nil, errors.New(message)
+			}
+			return nil, newAnthropicResponsesEmptyFailoverError(c, account, emptyErr.requestID, emptyErr.stopReason)
 		}
 	}
 
@@ -437,9 +465,7 @@ func (s *GatewayService) sendResponsesAsMessages(ctx context.Context, c *gin.Con
 	var forwardedBody []byte
 	var resp *http.Response
 	for retriedRotatedToken := false; ; {
-		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
-		releaseUpstreamCtx()
+		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(ctx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
 		if err != nil {
 			return nil, nil, fmt.Errorf("build upstream request: %w", err)
 		}
@@ -447,6 +473,9 @@ func (s *GatewayService) sendResponsesAsMessages(ctx context.Context, c *gin.Con
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
+			}
+			if messagesBudgetExpired(c) {
+				return nil, nil, messagesTimeout()
 			}
 			return nil, nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
 				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
@@ -713,22 +742,20 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
-	scanner := bufio.NewScanner(resp.Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
-
-	// Accumulate the final Anthropic response from streaming events
+	streamStatus := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses buffered", requestID)
+	// Non-streaming disconnect drain is managed by the handler.
+	streamStatus.clientGone = nil
+	defer streamStatus.stop()
+	streamStatus.protectResponsesOutput(c)
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
-	streamStatus := &anthropicCompatStream{body: resp.Body}
 
-	for scanner.Scan() {
-		// The JSON type is authoritative; SSE event fields are optional.
-		payload, ok := parseAnthropicSSEField(scanner.Text(), "data")
+	for {
+		line, ok := streamStatus.nextLine()
+		if !ok {
+			break
+		}
+		payload, ok := parseAnthropicSSEField(line, "data")
 		if !ok || payload == "" {
 			continue
 		}
@@ -750,8 +777,17 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		observer.ObserveAnthropic([]byte(payload))
 		MarkClaudeRefusalPayload(c, "", []byte(payload), &usage)
 		streamStatus.observe(&event, payload)
-		if streamStatus.upstreamErrType != "" {
+		if streamStatus.upstreamErrType != "" || event.Type == "message_stop" {
 			break
+		}
+		if event.Type != "ping" && event.Type != "message_start" {
+			streamStatus.markRealContent()
+		}
+		if b := event.ContentBlock; b != nil && (b.Type == "tool_use" || b.Type == "server_tool_use" || strings.TrimSpace(b.Text) != "") {
+			streamStatus.stopVisibleTimer()
+		}
+		if d := event.Delta; d != nil && d.Type == "text_delta" && strings.TrimSpace(d.Text) != "" {
+			streamStatus.stopVisibleTimer()
 		}
 
 		// message_start carries the initial response structure
@@ -770,12 +806,19 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			}
 		}
 
+		if responsesFinalDelta(&event) {
+			break
+		}
+
 		// Accumulate content blocks
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
 			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
 		}
 		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
 			idx := *event.Index
+			if idx == len(finalResp.Content) && event.Delta.Type == "text_delta" {
+				finalResp.Content = append(finalResp.Content, apicompat.AnthropicContentBlock{Type: "text"})
+			}
 			if idx >= 0 && idx < len(finalResp.Content) {
 				switch event.Delta.Type {
 				case "text_delta":
@@ -791,18 +834,14 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.L().Warn("forward_as_responses buffered: read error",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-		}
+	if errors.Is(streamStatus.readErr, errAnthropicNativeFirstContentTimeout) && messagesBudgetExpired(c) {
+		return nil, messagesTimeout()
 	}
-
-	streamStatus.readErr = scanner.Err()
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
+		if !streamStatus.visibleDeadline.IsZero() && replayableResponsesInterruption(failure) {
+			return nil, &anthropicResponsesEmptyError{requestID: requestID, stopReason: failure.errType, cause: failure.err}
+		}
 		if isGeminiModelTurnError(mappedModel, streamStatus.upstreamErrMessage) {
 			return nil, writeGeminiModelTurnError(c, originalModel, nil, nil)
 		}
@@ -822,8 +861,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	if finalResp == nil {
-		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
-		return nil, fmt.Errorf("upstream stream ended without response")
+		return nil, &anthropicResponsesEmptyError{requestID: requestID}
 	}
 
 	// Update usage from accumulated delta
@@ -836,12 +874,13 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	responsesResp.Model = originalModel // Use original model name
 
-	if isAnthropicBufferedReasoningOnlyCompletion(finalResp, responsesResp) {
+	if isAnthropicResponsesEmptyCompletion(responsesResp) {
+		UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
 		reasoningTokens := usage.thinkingTokens
 		if reasoningTokens == 0 && responsesResp.Usage != nil && responsesResp.Usage.OutputTokensDetails != nil {
 			reasoningTokens = responsesResp.Usage.OutputTokensDetails.ReasoningTokens
 		}
-		return nil, &anthropicResponsesReasoningOnlyError{
+		return nil, &anthropicResponsesEmptyError{
 			stopReason:          apicompat.AnthropicStopReasonString(finalResp.StopReason),
 			requestID:           requestID,
 			outputTokens:        usage.OutputTokens,
@@ -900,13 +939,14 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
-	writerSizeBeforeStream := c.Writer.Size()
+	writerSizeBeforeStream := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 	headersWritten := false
 	ensureSSEHeaders := func() {
 		if headersWritten {
 			return
 		}
 		headersWritten = true
+		StopOpenAICompactSSEKeepaliveCommitted(c)
 		if c.Writer.Written() {
 			return
 		}
@@ -931,12 +971,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses", requestID)
 	defer stream.stop()
-	firstContentTimeout := defaultStreamFirstContentTimeout
-	if streamInterval := anthropicNativeStreamInterval(s.cfg); streamInterval > 0 && streamInterval < firstContentTimeout {
-		firstContentTimeout = streamInterval
-	}
-	firstContentTimeout = messagesContentWait(c, firstContentTimeout)
-	stream.enablePreContentProtection(firstContentTimeout)
+	stream.protectResponsesOutput(c)
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -956,7 +991,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 	}
 
-	reasoningOnlyEmpty := false
+	emptyCompletion := false
 	visibleOutputCommitted := false
 	bufferedPreVisible := make([]apicompat.ResponsesStreamEvent, 0, 8)
 	bufferedPreVisibleBytes := 0
@@ -1012,15 +1047,19 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	emitResponsesEvents := func(events []apicompat.ResponsesStreamEvent) {
 		wrote := false
 		for _, evt := range events {
-			if evt.Type == "response.completed" && isAnthropicResponsesReasoningOnlyCompletion(evt.Response) {
-				reasoningOnlyEmpty = true
+			if evt.Type == "response.completed" && isAnthropicResponsesEmptyCompletion(evt.Response) {
+				emptyCompletion = true
 				if state.SequenceNumber > 0 {
 					state.SequenceNumber--
 				}
 				break
 			}
+			visible := isVisibleOrTerminalResponsesEvent(evt)
+			if visible {
+				stream.stopVisibleTimer()
+			}
 			if !visibleOutputCommitted {
-				if !isVisibleOrTerminalResponsesEvent(evt) {
+				if !visible {
 					evtSize := estimateResponsesStreamEventBytes(evt)
 					if len(bufferedPreVisible)+1 <= maxResponsesPreVisibleBufferEvents &&
 						bufferedPreVisibleBytes+evtSize <= maxResponsesPreVisibleBufferBytes {
@@ -1091,9 +1130,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			// Pre-content / pre-visible timeouts with 0 bytes written to the client
 			// return cleanly without writing SSE headers or a failure frame so
 			// ForwardAsResponses can convert them into 0-byte 504 failover errors.
-			if c.Writer.Size() == writerSizeBeforeStream &&
-				(errors.Is(failure.err, errAnthropicNativeFirstContentTimeout) || errors.Is(failure.err, errAnthropicNativeStreamIdle)) {
-				return nil, failure.err
+			if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
+				if errors.Is(failure.err, errAnthropicNativeFirstContentTimeout) || errors.Is(failure.err, errAnthropicNativeStreamIdle) {
+					return nil, failure.err
+				}
+				if replayableResponsesInterruption(failure) {
+					return nil, &anthropicResponsesEmptyError{requestID: requestID, stopReason: failure.errType, cause: failure.err}
+				}
 			}
 			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 				ensureSSEHeaders()
@@ -1106,14 +1149,15 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if stream.clientDisconnected {
 			return resultWithUsage(), nil
 		}
-		if !reasoningOnlyEmpty {
+		if !emptyCompletion {
 			if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
 				emitResponsesEvents(finalEvents)
 			}
 		}
-		if reasoningOnlyEmpty {
-			clientOutputStarted := c.Writer.Size() != writerSizeBeforeStream
-			reasoningErr := &anthropicResponsesReasoningOnlyError{
+		if emptyCompletion || !state.CompletedSent {
+			UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+			clientOutputStarted := OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream
+			emptyErr := &anthropicResponsesEmptyError{
 				stopReason:          state.StopReason,
 				requestID:           requestID,
 				outputTokens:        usage.OutputTokens,
@@ -1124,17 +1168,17 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			if clientOutputStarted {
 				ensureSSEHeaders()
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, &anthropicCompatStreamFailure{
-					err:     reasoningErr,
+					err:     emptyErr,
 					errType: "server_error",
-					message: anthropicResponsesReasoningOnlyMessage,
+					message: anthropicResponsesEmptyMessage,
 				})
 				res := resultWithUsage()
 				if !res.Usage.hasObservedTokens() {
-					return nil, reasoningErr
+					return nil, emptyErr
 				}
-				return res, reasoningErr
+				return res, emptyErr
 			}
-			return nil, reasoningErr
+			return nil, emptyErr
 		}
 		return resultWithUsage(), nil
 	}
@@ -1207,19 +1251,38 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			if stream.upstreamErrType != "" {
 				break
 			}
-			if event.Type == "message_stop" {
-				flushToolNameCarry(c, state.CreatedSent || c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+			terminal := event.Type == "message_stop" || responsesFinalDelta(&event)
+			if terminal {
+				flushToolNameCarry(c, state.CreatedSent || OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream, toolNameRestorer, processEvent)
 			}
 			processEvent(&event)
+			if terminal {
+				return finalizeStream()
+			}
 		}
 		if stream.upstreamErrType != "" || timedOut {
 			break
 		}
 	}
 
-	shouldFlushCarry := c.Writer.Size() != writerSizeBeforeStream || (stream.failure() == nil && state.CreatedSent)
+	shouldFlushCarry := OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream || (stream.failure() == nil && state.CreatedSent)
 	flushToolNameCarry(c, shouldFlushCarry, toolNameRestorer, processEvent)
 	return finalizeStream()
+}
+
+// Only transport interruptions before any usable output are replayable.
+// Cancellation and local reader limits must keep their original error.
+func replayableResponsesInterruption(failure *anthropicCompatStreamFailure) bool {
+	return (failure.errType == "stream_incomplete" || failure.errType == "stream_read_error") &&
+		!errors.Is(failure.err, context.Canceled) && !errors.Is(failure.err, context.DeadlineExceeded) &&
+		!errors.Is(failure.err, errSSETransportLimit)
+}
+
+// A Messages relay may leave the connection open after its final usage
+// snapshot. A stop reason without usage can still be followed by usage.
+func responsesFinalDelta(event *apicompat.AnthropicStreamEvent) bool {
+	return event.Type == "message_delta" && event.Delta != nil && event.Delta.StopReason != "" &&
+		(event.Usage != nil || event.Delta.StopReason == "refusal")
 }
 
 // appendRawJSON appends a JSON fragment string to existing raw JSON.
@@ -1235,9 +1298,10 @@ func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
 	return json.RawMessage(string(existing) + fragment)
 }
 
-const anthropicResponsesReasoningOnlyMessage = "Upstream completed with reasoning only and no visible output"
+const anthropicResponsesEmptyMessage = "Upstream completed without visible text or a tool call"
 
-type anthropicResponsesReasoningOnlyError struct {
+type anthropicResponsesEmptyError struct {
+	cause               error
 	stopReason          string
 	requestID           string
 	outputTokens        int
@@ -1246,42 +1310,25 @@ type anthropicResponsesReasoningOnlyError struct {
 	clientOutputStarted bool
 }
 
-func (e *anthropicResponsesReasoningOnlyError) Error() string {
+func (e *anthropicResponsesEmptyError) Unwrap() error { return e.cause }
+
+func (e *anthropicResponsesEmptyError) Error() string {
 	if e == nil {
-		return anthropicResponsesReasoningOnlyMessage
+		return anthropicResponsesEmptyMessage
 	}
 	if strings.TrimSpace(e.stopReason) != "" {
-		return fmt.Sprintf("%s (stop_reason=%s)", anthropicResponsesReasoningOnlyMessage, e.stopReason)
+		return fmt.Sprintf("%s (stop_reason=%s)", anthropicResponsesEmptyMessage, e.stopReason)
 	}
-	return anthropicResponsesReasoningOnlyMessage
+	return anthropicResponsesEmptyMessage
 }
 
-func isAnthropicResponsesReasoningOnlyCompletion(resp *apicompat.ResponsesResponse) bool {
-	if resp == nil || resp.Status != "completed" {
-		return false
-	}
-	return apicompat.ResponsesOutputIsReasoningOnly(resp.Output)
+func isAnthropicResponsesEmptyCompletion(resp *apicompat.ResponsesResponse) bool {
+	return resp != nil && resp.Status == "completed" && !apicompat.ResponsesOutputsHaveVisibleProduct(resp.Output)
 }
 
-func isAnthropicBufferedReasoningOnlyCompletion(finalResp *apicompat.AnthropicResponse, resp *apicompat.ResponsesResponse) bool {
-	if resp == nil || resp.Status != "completed" {
-		return false
-	}
-	if apicompat.ResponsesOutputIsReasoningOnly(resp.Output) {
-		return true
-	}
-	if finalResp == nil || apicompat.ResponsesOutputsHaveVisibleProduct(resp.Output) {
-		return false
-	}
-	for _, block := range finalResp.Content {
-		if block.Type == "thinking" || block.Type == "redacted_thinking" {
-			return true
-		}
-	}
-	return false
-}
+const GatewayFailureReasonResponsesEmpty GatewayFailureReason = "responses_empty_completion"
 
-func newAnthropicResponsesReasoningOnlyFailoverError(c *gin.Context, account *Account, upstreamRequestID, stopReason string) *UpstreamFailoverError {
+func newAnthropicResponsesEmptyFailoverError(c *gin.Context, account *Account, upstreamRequestID, stopReason string) *UpstreamFailoverError {
 	accountID := int64(0)
 	accountName := ""
 	platform := PlatformAnthropic
@@ -1290,9 +1337,9 @@ func newAnthropicResponsesReasoningOnlyFailoverError(c *gin.Context, account *Ac
 		accountName = account.Name
 		platform = account.Platform
 	}
-	msg := anthropicResponsesReasoningOnlyMessage
+	msg := anthropicResponsesEmptyMessage
 	if strings.TrimSpace(stopReason) != "" {
-		msg = fmt.Sprintf("%s (stop_reason=%s)", anthropicResponsesReasoningOnlyMessage, stopReason)
+		msg = fmt.Sprintf("%s (stop_reason=%s)", anthropicResponsesEmptyMessage, stopReason)
 	}
 	setOpsUpstreamError(c, http.StatusBadGateway, msg, "")
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -1309,7 +1356,7 @@ func newAnthropicResponsesReasoningOnlyFailoverError(c *gin.Context, account *Ac
 	body, _ := json.Marshal(map[string]any{
 		"error": map[string]any{
 			"type":    "upstream_error",
-			"code":    "reasoning_only_empty_completion",
+			"code":    GatewayFailureReasonResponsesEmpty,
 			"message": msg,
 		},
 	})
@@ -1321,6 +1368,9 @@ func newAnthropicResponsesReasoningOnlyFailoverError(c *gin.Context, account *Ac
 		StatusCode:             http.StatusBadGateway,
 		ResponseBody:           body,
 		ResponseHeaders:        headers,
+		Reason:                 GatewayFailureReasonResponsesEmpty,
+		Stage:                  GatewayFailureStageInference,
+		RebindStickyOnSuccess:  true,
 		RequestScopedTransient: true,
 	}
 }
@@ -1349,7 +1399,7 @@ func estimateResponsesStreamEventBytes(evt apicompat.ResponsesStreamEvent) int {
 
 // isVisibleOrTerminalResponsesEvent reports whether a Responses SSE event
 // represents concrete visible output (non-whitespace text/refusal, tool call,
-// web search, etc.) or a non-reasoning-only terminal frame that should flush
+// web search, etc.) or a non-empty terminal frame that should flush
 // buffered pre-visible events (response.created, reasoning items) to the client.
 func isVisibleOrTerminalResponsesEvent(evt apicompat.ResponsesStreamEvent) bool {
 	switch evt.Type {
@@ -1447,6 +1497,7 @@ func writeGeminiModelTurnError(c *gin.Context, model string, state *apicompat.An
 	const code = "invalid_request_error"
 	const message = geminiModelTurnError + " End the input with a user message or a matching tool result."
 	setOpsUpstreamError(c, http.StatusBadRequest, geminiModelTurnError, "")
+	StopOpenAICompactSSEKeepaliveCommitted(c)
 	if !c.Writer.Written() {
 		c.Header("Content-Type", "application/json; charset=utf-8")
 		writeResponsesError(c, http.StatusBadRequest, code, message)
@@ -1467,7 +1518,7 @@ func writeGeminiModelTurnError(c *gin.Context, model string, state *apicompat.An
 // headers, emit a protocol-compliant response.failed SSE frame.
 func writeResponsesError(c *gin.Context, statusCode int, code, message string) {
 	MarkResponseCommitted(c)
-	if gatewaySSEStarted(c) {
+	if StopOpenAICompactSSEKeepaliveCommitted(c) || gatewaySSEStarted(c) {
 		writePreOutputResponsesFailedSSE(c, statusCode, code, message)
 		return
 	}

@@ -36,7 +36,7 @@ func gatewayStreamHasOnlyHeartbeats(c *gin.Context) bool {
 		return false
 	}
 	heartbeatBytes, _ := value.(int)
-	return heartbeatBytes > 0 && c.Writer.Size() == heartbeatBytes
+	return heartbeatBytes > 0 && service.OpenAICompactKeepaliveAdjustedWrittenSize(c) == heartbeatBytes
 }
 
 // claudeCodeValidator is a singleton validator for Claude Code client detection

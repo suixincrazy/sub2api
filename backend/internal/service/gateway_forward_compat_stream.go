@@ -46,6 +46,8 @@ type anthropicCompatStream struct {
 	firstContentTimeout  time.Duration
 	firstContentDeadline time.Time
 	firstContentTimer    *time.Timer
+	visibleDeadline      time.Time
+	visibleTimer         *time.Timer
 	realContentStarted   bool
 	// upstreamErr* 记录上游流内的 error 事件；收到后调用方结束读取。
 	upstreamErrType    string
@@ -87,6 +89,7 @@ func newAnthropicCompatStream(cfg *config.Config, c *gin.Context, resp *http.Res
 
 func (st *anthropicCompatStream) stop() {
 	st.stopFirstContentTimer()
+	st.stopVisibleTimer()
 	st.pump.stop()
 }
 
@@ -116,12 +119,34 @@ func (st *anthropicCompatStream) stopFirstContentTimer() {
 	st.firstContentTimer = nil
 }
 
+// Thinking is activity for the idle timer, but is not usable client output.
+// Start this timer only after the first-content timer hands off to idle.
+func (st *anthropicCompatStream) protectResponsesOutput(c *gin.Context) {
+	wait := messagesContentWait(c, defaultStreamFirstContentTimeout)
+	st.visibleDeadline = time.Now().Add(wait)
+	if idle := st.pump.interval; idle > 0 {
+		wait = min(wait, idle)
+	}
+	st.enablePreContentProtection(wait)
+}
+
+func (st *anthropicCompatStream) stopVisibleTimer() {
+	st.visibleDeadline = time.Time{}
+	if st.visibleTimer != nil {
+		st.visibleTimer.Stop()
+		st.visibleTimer = nil
+	}
+}
+
 // markRealContent 标记已收到首个真实内容事件（非 ping/注释/message_start），
 // 停止首内容计时器并刷新真实事件空闲计时器。
 func (st *anthropicCompatStream) markRealContent() {
 	if !st.realContentStarted {
 		st.realContentStarted = true
 		st.stopFirstContentTimer()
+		if !st.visibleDeadline.IsZero() && !st.clientDisconnected {
+			st.visibleTimer = time.NewTimer(time.Until(st.visibleDeadline))
+		}
 	}
 	st.pump.markActivity()
 }
@@ -160,6 +185,7 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 	st.clientDisconnected = true
 	st.clientGone = nil
 	st.stopFirstContentTimer()
+	st.stopVisibleTimer()
 	st.pump.enableInterval(anthropicCompatDisconnectDrainInterval)
 	logger.L().Info(st.logPrefix+" stream: client disconnected, continuing to drain upstream for billing",
 		zap.String("request_id", st.requestID),
@@ -171,7 +197,29 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 // 上游流结束时请求 ctx 已取消的，按客户端已断开收尾。
 func (st *anthropicCompatStream) nextLine() (string, bool) {
 	for {
-		line, err := st.pump.nextOrSignals(st.clientGone, st.firstContentTimer)
+		var deadline <-chan time.Time
+		if st.firstContentTimer != nil && !st.visibleDeadline.IsZero() && time.Since(st.visibleDeadline) > 10*time.Millisecond {
+			st.readErr = errAnthropicNativeFirstContentTimeout
+			_ = st.body.Close()
+			return "", false
+		}
+		if st.clientGone != nil {
+			select {
+			case <-st.clientGone:
+				st.markClientDisconnected()
+			default:
+			}
+		}
+		if st.visibleTimer != nil {
+			// A continuously ready line queue must not mask the absolute limit.
+			if !time.Now().Before(st.visibleDeadline) {
+				st.readErr = errAnthropicNativeFirstContentTimeout
+				_ = st.body.Close()
+				return "", false
+			}
+			deadline = st.visibleTimer.C
+		}
+		line, err := st.pump.nextOrSignals(st.clientGone, st.firstContentTimer, deadline)
 		if err == nil {
 			if payload, ok := extractOpenAISSEDataLine(line); ok && strings.TrimSpace(payload) == "[DONE]" {
 				st.sawTerminal = true
@@ -309,7 +357,7 @@ func finishAnthropicCompatStreamFailure(c *gin.Context, writerSizeBeforeStream i
 			usageCopy := result.Usage
 			sseErr.ObservedUsage = &usageCopy
 		}
-		if c.Writer.Size() != writerSizeBeforeStream {
+		if OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream {
 			writeFailure()
 		}
 		return nil, failure.err

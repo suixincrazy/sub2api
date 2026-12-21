@@ -102,14 +102,14 @@ func (p *anthropicNativeLinePump) next() (string, error) {
 // nextOrClientGone 与 next 相同，另在等待期间 clientGone 关闭时返回
 // errAnthropicNativeClientGone。clientGone 为 nil 时不监听。
 func (p *anthropicNativeLinePump) nextOrClientGone(clientGone <-chan struct{}) (string, error) {
-	return p.nextOrSignals(clientGone, nil)
+	return p.nextOrSignals(clientGone, nil, nil)
 }
 
 // nextOrSignals 与 nextOrClientGone 相同，另支持在首内容阶段监听 firstContentTimer；
 // firstContentTimer 非 nil 时仅以首内容超时为准，避免与 streamInterval 竞态。
 // 边界命中 firstContentTimer 时若 p.events 已有缓冲行，先以 10ms 宽限重装计时器再交付该行，
 // 防止单发计时器被消耗后遇到 message_start/畸形行导致后续永久挂起。
-func (p *anthropicNativeLinePump) nextOrSignals(clientGone <-chan struct{}, firstContentTimer *time.Timer) (string, error) {
+func (p *anthropicNativeLinePump) nextOrSignals(clientGone <-chan struct{}, firstContentTimer *time.Timer, visibleDeadline <-chan time.Time) (string, error) {
 	for {
 		var firstContentCh <-chan time.Time
 		var timeoutCh <-chan time.Time
@@ -121,6 +121,8 @@ func (p *anthropicNativeLinePump) nextOrSignals(clientGone <-chan struct{}, firs
 		select {
 		case ev, ok := <-p.events:
 			return p.deliver(ev, ok)
+		case <-visibleDeadline:
+			return "", errAnthropicNativeFirstContentTimeout
 		case <-firstContentCh:
 			select {
 			case ev, ok := <-p.events:

@@ -269,7 +269,7 @@ func (s *FailoverState) RecordAttemptElapsed(d time.Duration) {
 // 429 不在内：服务层已有同号 429 重发（retryUpstream429），再叠一层只会成倍拖长。
 func stickyAccountRetryEligible(failoverErr *service.UpstreamFailoverError) bool {
 	if failoverErr == nil || failoverErr.IsCredentialFailure() || failoverErr.BoundUpstreamPassthrough ||
-		failoverErr.Stage == service.GatewayFailureStageRequestCompatibility {
+		failoverErr.Reason == service.GatewayFailureReasonResponsesEmpty || failoverErr.Stage == service.GatewayFailureStageRequestCompatibility {
 		return false
 	}
 	switch failoverErr.StatusCode {
@@ -516,7 +516,8 @@ func shouldRetryAfterSelectionExhausted(failoverErr *service.UpstreamFailoverErr
 	// candidate in the pool has timed out, do not loop the same stalled pool
 	// repeatedly for tens of minutes.
 	switch failoverErr.Reason {
-	case service.GatewayFailureReason("stream_first_content_timeout"),
+	case service.GatewayFailureReasonResponsesEmpty, "messages_first_content_deadline",
+		service.GatewayFailureReason("stream_first_content_timeout"),
 		service.GatewayFailureReason("stream_data_interval_timeout"),
 		service.GatewayFailureReason("gemini_stream_first_content_timeout"):
 		return false

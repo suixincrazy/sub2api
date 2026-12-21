@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -168,6 +169,7 @@ func TestCompositePoolResponsesAnthropicAccountUsesGenericConversion(t *testing.
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, int64(12), gjson.GetBytes(rec.Body.Bytes(), "usage.input_tokens").Int())
 	require.Equal(t, int64(5), gjson.GetBytes(rec.Body.Bytes(), "usage.output_tokens").Int())
+	require.Equal(t, "hi from anthropic", gjson.GetBytes(rec.Body.Bytes(), "output.0.content.0.text").String())
 
 	calls := h.gwUpstream.snapshot()
 	require.Len(t, calls, 1)
@@ -222,13 +224,14 @@ func TestCompositePoolResponsesGeminiModelTurnError(t *testing.T) {
 	const raw = `{"error":{"message":"` + msg + `","code":400,"status":"INVALID_ARGUMENT"}}`
 	event := "event: error\ndata: " + `{"type":"error","error":{"type":"api_error","message":` + mustJSON(t, "Upstream HTTP 400: "+raw) + "}}\n\n"
 	for _, tc := range []struct {
-		name                    string
-		stream, direct, started bool
+		name                             string
+		stream, direct, started, visible bool
 	}{
 		{name: "stream", stream: true},
 		{name: "buffered"},
 		{name: "direct", direct: true},
-		{name: "after start", stream: true, started: true},
+		{name: "metadata only", stream: true, started: true},
+		{name: "visible output", stream: true, started: true, visible: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			accounts := []*service.Account{poolAnthropicAccount(42201, 41011, 0), poolAnthropicAccount(42202, 41011, 1)}
@@ -241,14 +244,21 @@ func TestCompositePoolResponsesGeminiModelTurnError(t *testing.T) {
 				if tc.direct {
 					status, media, data = http.StatusBadRequest, "application/json", raw
 				} else if tc.started {
-					data = `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}` + "\n\n" + event
+					if tc.visible {
+						data = `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}
+
+` + data
+					}
+					data = `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}` + "\n\n" + data
 				}
 				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {media}}, Body: io.NopCloser(strings.NewReader(data))}
 			}
 			body := fmt.Sprintf(`{"model":"my-model","stream":%t,"input":"sample"}`, tc.stream)
 			c, rec := h.newRequest(t, "/v1/responses", body, service.PlatformAnthropic, service.PlatformKimi)
 			h.handler.Responses(c)
-			if tc.started {
+			if tc.visible {
 				require.Equal(t, http.StatusOK, rec.Code)
 				require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.failed"))
 				require.Contains(t, rec.Body.String(), "invalid_request_error")
@@ -267,6 +277,75 @@ func TestCompositePoolResponsesGeminiModelTurnError(t *testing.T) {
 
 // Responses 委派链返回 failover 错误：走既有 failover 语义换号重选，改用
 // anthropic 原生账号的 generic 转换链完成请求。
+func TestCompositePoolResponsesEmptyTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name, stop         string
+		recover, heartbeat bool
+		status, attempts   int
+	}{
+		{"recover on backup", "end_turn", true, false, 200, 2},
+		{"exhaust once", "end_turn", false, false, 502, 2},
+		{"explicit refusal", "refusal", false, false, 400, 1},
+		{"recover after heartbeat", "end_turn", true, true, 200, 2},
+		{"exhaust after heartbeat", "end_turn", false, true, 200, 2},
+		{"refusal after heartbeat", "refusal", false, true, 200, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCompositePoolMessagesHarness(t, []*service.Account{poolAnthropicAccount(42201, 41011, 0), poolAnthropicAccount(42202, 41011, 1)})
+			if tc.heartbeat {
+				h.handler.cfg.Gateway.StreamKeepaliveInterval = 1
+			}
+			h.gwUpstream.respond = func(_ compositePoolUpstreamCall, index int) *http.Response {
+				if tc.heartbeat && index == 0 {
+					time.Sleep(1250 * time.Millisecond)
+				}
+				if tc.recover && index > 0 {
+					return anthropicMessagesSSEStreamResponse()
+				}
+				data := fmt.Sprintf(`data: {"type":"message_start","message":{"id":"empty","type":"message","role":"assistant","content":[],"usage":{"input_tokens":33}}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"%s"},"usage":{"output_tokens":0}}
+
+data: {"type":"message_stop"}
+
+`, tc.stop)
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data))}
+			}
+			c, rec := h.newRequest(t, "/v1/responses", `{"model":"my-model","stream":true,"input":"hello"}`, service.PlatformAnthropic, service.PlatformKimi)
+			h.handler.Responses(c)
+			calls := h.gwUpstream.snapshot()
+			require.Len(t, calls, tc.attempts)
+			if len(calls) == 2 {
+				require.NotEqual(t, calls[0].AccountID, calls[1].AccountID)
+			}
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			if tc.heartbeat {
+				require.Contains(t, rec.Body.String(), ": keepalive\n\n")
+				require.Contains(t, rec.Header().Get("Content-Type"), "text/event-stream")
+			}
+			if tc.recover {
+				require.NotContains(t, rec.Body.String(), "response.failed")
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.completed"))
+				require.NotContains(t, rec.Body.String(), "empty")
+				logs := h.usageRepo.snapshot()
+				require.Len(t, logs, 1)
+				require.Equal(t, 12, logs[0].InputTokens)
+				require.Equal(t, calls[1].AccountID, logs[0].AccountID)
+			} else {
+				require.NotContains(t, rec.Body.String(), "response.completed")
+				if tc.heartbeat {
+					require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.failed"))
+					if tc.stop == "refusal" {
+						require.Contains(t, rec.Body.String(), "refusal")
+					}
+				} else {
+					require.NotEmpty(t, gjson.Get(rec.Body.String(), "error.message").String())
+				}
+			}
+		})
+	}
+}
+
 func TestCompositePoolResponsesDelegationFailoverSwitchesAccount(t *testing.T) {
 	h := newCompositePoolMessagesHarness(t, []*service.Account{
 		poolKimiAccount(42301, 41011, 0),

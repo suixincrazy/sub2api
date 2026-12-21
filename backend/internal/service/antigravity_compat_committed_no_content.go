@@ -28,8 +28,8 @@ func IsAntigravityCompatCommittedNoContent(err error) bool {
 	if errors.As(err, &target) {
 		return true
 	}
-	var reasoningOnly *anthropicResponsesReasoningOnlyError
-	return errors.As(err, &reasoningOnly) && reasoningOnly.clientOutputStarted
+	var empty *anthropicResponsesEmptyError
+	return errors.As(err, &empty) && empty.clientOutputStarted
 }
 
 // ReleaseStickySessionAfterCommittedNoContent removes the session's sticky

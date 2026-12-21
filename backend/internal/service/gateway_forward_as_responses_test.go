@@ -411,6 +411,9 @@ func TestHandleResponsesStreamingResponse_NormalizesTerminalUsage(t *testing.T) 
 					`event: message_start`,
 					`data: {"type":"message_start","message":{"id":"msg_usage","type":"message","role":"assistant","content":[],"model":"k3","stop_reason":"","usage":{` + tt.startUsage + `}}}`,
 					``,
+					`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`, ``,
+					`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`, ``,
+					`data: {"type":"content_block_stop","index":0}`, ``,
 					`event: message_delta`,
 					`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{` + tt.deltaUsage + `}}`,
 					``,
@@ -594,6 +597,8 @@ func TestHandleResponsesStreamingResponse_CompactSSEFormat(t *testing.T) {
 	require.Equal(t, 15, result.Usage.InputTokens)
 	require.Equal(t, 6, result.Usage.OutputTokens)
 	require.Contains(t, rec.Body.String(), `response.completed`)
+	require.Equal(t, 1, strings.Count(rec.Body.String(), `"delta":"OK"`))
+	require.Contains(t, rec.Body.String(), `"text":"OK"`)
 }
 
 func TestClaude55ResponsesSignedThinkingBufferedAndStreamed(t *testing.T) {
@@ -816,7 +821,7 @@ func TestForwardAsResponses_ReasoningOnlyCompletionTriggersFailureOrFailover(t *
 		wantIncomplete     bool
 	}{
 		{name: "stream_end_turn_zero_byte_failover", stream: true, stopReason: "end_turn", includeMessageStop: true, wantFailover: true},
-		{name: "stream_refusal_zero_byte_failover", stream: true, stopReason: "refusal", includeMessageStop: true, wantFailover: true},
+		{name: "stream_refusal_stops_without_replay", stream: true, stopReason: "refusal", includeMessageStop: true},
 		{name: "stream_truncated_no_message_stop_zero_byte_failover", stream: true, stopReason: "end_turn", includeMessageStop: false, wantFailover: true},
 		{name: "buffered_end_turn_failover", stream: false, stopReason: "end_turn", includeMessageStop: true, wantFailover: true},
 		{name: "stream_max_tokens_stays_incomplete", stream: true, stopReason: "max_tokens", includeMessageStop: true, wantIncomplete: true},
@@ -852,6 +857,18 @@ func TestForwardAsResponses_ReasoningOnlyCompletionTriggersFailureOrFailover(t *
 				} else {
 					require.Equal(t, "incomplete", gjson.Get(rec.Body.String(), "status").String())
 				}
+				return
+			}
+
+			if tc.stopReason == "refusal" {
+				var failure *UpstreamFailoverError
+				require.Error(t, err)
+				require.False(t, errors.As(err, &failure))
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.code").String())
+				mark := GetOpsCyberPolicy(c)
+				require.NotNil(t, mark)
+				require.Equal(t, 155, mark.UpstreamOutTok)
 				return
 			}
 

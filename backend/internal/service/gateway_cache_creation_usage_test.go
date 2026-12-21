@@ -149,7 +149,7 @@ func TestAnthropicCacheCreationMissingDetailForwardBillingBoundary(t *testing.T)
 		for _, route := range []string{"standard", "passthrough", "responses", "buffered responses", "chat", "buffered chat"} {
 			for _, terminal := range []string{"stop", "eof"} {
 				t.Run(test.name+"/"+route+"/"+terminal, func(t *testing.T) {
-					payload := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cache\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2," + test.start + "}}}\n\n"
+					payload := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cache\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2," + test.start + "}}}\n\n" + anthropicBillingTextSSE
 					for range 2 {
 						payload += "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":" + test.delta + "}\n\n"
 					}
@@ -403,6 +403,8 @@ func TestAnthropicCacheCreationMarshaledSSEBoundary(t *testing.T) {
 						InputTokens: 10, CacheCreationInputTokens: test.aggregate, CacheCreationInputTokensPresent: test.present,
 						CacheCreation: &apicompat.AnthropicCacheCreation{Ephemeral5mInputTokens: &cache5m},
 					}}},
+					{Type: "content_block_start", ContentBlock: &apicompat.AnthropicContentBlock{Type: "text", Text: "ok"}},
+					{Type: "content_block_stop"},
 					{Type: "message_delta", Usage: &apicompat.AnthropicUsage{OutputTokens: 2, CacheCreation: &apicompat.AnthropicCacheCreation{Ephemeral1hInputTokens: &cache1h}}},
 					{Type: "message_delta", Delta: &apicompat.AnthropicDelta{StopReason: "end_turn"}, Usage: &apicompat.AnthropicUsage{OutputTokens: 2}},
 				}
@@ -643,7 +645,7 @@ func TestAnthropicCacheOnlyBufferedSSEUsage(t *testing.T) {
 		for _, adapter := range []string{"responses", "chat", "native responses", "native chat"} {
 			for _, terminal := range []string{"message_stop", "eof"} {
 				t.Run(test.name+"/"+adapter+"/"+terminal, func(t *testing.T) {
-					stream := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cache\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"content\":[],\"usage\":" + test.start + "}}\n\n"
+					stream := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cache\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"content\":[],\"usage\":" + test.start + "}}\n\n" + anthropicBillingTextSSE
 					for range 2 {
 						stream += "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":" + test.delta + "}\n\n"
 					}

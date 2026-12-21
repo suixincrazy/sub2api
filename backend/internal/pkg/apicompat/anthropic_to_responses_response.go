@@ -327,6 +327,15 @@ func AnthropicEventToResponsesEvents(
 	case "content_block_start":
 		return anthToResHandleContentBlockStart(evt, state)
 	case "content_block_delta":
+		// Some compatible relays omit the text block start. SDK clients
+		// require both item and part before the first text delta.
+		if state.CreatedSent && !state.textPartOpen && evt.Delta != nil &&
+			evt.Delta.Type == "text_delta" && evt.Delta.Text != "" &&
+			(state.CurrentItemType == "" || state.CurrentItemType == "message") {
+			return anthToResHandleContentBlockStart(&AnthropicStreamEvent{
+				ContentBlock: &AnthropicContentBlock{Type: "text", Text: evt.Delta.Text},
+			}, state)
+		}
 		return anthToResHandleContentBlockDelta(evt, state)
 	case "content_block_stop":
 		return anthToResHandleContentBlockStop(evt, state)
@@ -614,6 +623,12 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 		state.textAccumBuffer = nil
 		state.CurrentAnnotations = nil
 		state.textPartOpen = true
+		// Some Messages relays send the first (or only) text on the start frame.
+		if text := evt.ContentBlock.Text; text != "" {
+			events = append(events, anthToResHandleContentBlockDelta(&AnthropicStreamEvent{
+				Delta: &AnthropicDelta{Type: "text_delta", Text: text},
+			}, state)...)
+		}
 
 	case "tool_use":
 		// Close previous item if any

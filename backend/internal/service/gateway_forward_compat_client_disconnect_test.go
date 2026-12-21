@@ -263,6 +263,13 @@ func TestAnthropicCompatStreaming_ReadErrorBeforeTerminalEventFails(t *testing.T
 				if tc.wantErr {
 					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 					require.NotErrorIs(t, err, errAnthropicNativeStreamIdle)
+					if name == "responses" && tc.name != "after_text" {
+						var empty *anthropicResponsesEmptyError
+						require.ErrorAs(t, err, &empty)
+						require.Nil(t, result)
+						require.False(t, c.Writer.Written())
+						return
+					}
 					require.NotContains(t, rec.Body.String(), compatStreamTerminalMarkers[name])
 					require.Contains(t, rec.Body.String(), compatStreamFailureMarkers[name])
 					require.Contains(t, rec.Body.String(), "stream_read_error")
@@ -349,7 +356,7 @@ func TestAnthropicCompatStreaming_EOFWithoutTerminalEventFails(t *testing.T) {
 	}
 }
 
-func TestAnthropicCompatStreaming_EOFBeforeMessageStartKeepsExistingEnding(t *testing.T) {
+func TestAnthropicCompatStreaming_EOFBeforeMessageStart(t *testing.T) {
 	for name, handle := range compatStreamHandlers() {
 		t.Run(name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
@@ -358,6 +365,13 @@ func TestAnthropicCompatStreaming_EOFBeforeMessageStartKeepsExistingEnding(t *te
 
 			result, err := handle(&GatewayService{}, &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"))}, c)
 
+			if name == "responses" {
+				var empty *anthropicResponsesEmptyError
+				require.ErrorAs(t, err, &empty)
+				require.Nil(t, result)
+				require.False(t, c.Writer.Written())
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.NotContains(t, rec.Body.String(), compatStreamFailureMarkers[name])
