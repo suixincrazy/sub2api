@@ -256,10 +256,28 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	for _, item := range items {
 		switch {
 		case item.Role == "system" || item.Role == "developer":
-			text := extractTextFromContent(item.Content)
-			if text != "" {
-				systemParts = append(systemParts, text)
+			if len(messages) == 0 {
+				text := extractTextFromContent(item.Content)
+				if text != "" {
+					systemParts = append(systemParts, text)
+				}
+				continue
 			}
+			// Mid-conversation developer/system notices (e.g. Codex <command_sessions>,
+			// <heartbeat_instructions>, approval notices) stay in messages as user
+			// content so they do not mutate top-level system and bust prefix cache,
+			// and do not leave a trailing assistant turn when no user item follows.
+			content, err := convertResponsesDeveloperToAnthropicContent(item.Content)
+			if err != nil {
+				return nil, nil, err
+			}
+			if anthropicContentIsEmpty(content) || anthropicContentIsOnlyBlankText(content) {
+				continue
+			}
+			messages = append(messages, AnthropicMessage{
+				Role:    "user",
+				Content: content,
+			})
 
 		case item.Type == "function_call":
 			// function_call → assistant message with tool_use block
@@ -686,6 +704,65 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 		case "input_file":
 			src := dataURIToAnthropicFileSource(p.FileData)
 			if src != nil {
+				blocks = append(blocks, AnthropicContentBlock{
+					Type:   "document",
+					Source: src,
+				})
+			}
+		}
+	}
+
+	if len(blocks) == 0 {
+		return json.Marshal("")
+	}
+	return json.Marshal(blocks)
+}
+
+// convertResponsesDeveloperToAnthropicContent converts a mid-conversation
+// developer/system message into Anthropic user content while filtering out
+// whitespace-only text parts that Anthropic rejects with HTTP 400 and keeping
+// output_text parity with extractTextFromContent.
+func convertResponsesDeveloperToAnthropicContent(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 {
+		return json.Marshal("")
+	}
+
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if strings.TrimSpace(s) == "" {
+			return json.Marshal("")
+		}
+		return json.Marshal(s)
+	}
+
+	var parts []ResponsesContentPart
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		text := extractTextFromContent(raw)
+		if strings.TrimSpace(text) == "" {
+			return json.Marshal("")
+		}
+		return json.Marshal(text)
+	}
+
+	var blocks []AnthropicContentBlock
+	for _, p := range parts {
+		switch p.Type {
+		case "input_text", "output_text", "text":
+			if strings.TrimSpace(p.Text) != "" {
+				blocks = append(blocks, AnthropicContentBlock{
+					Type: "text",
+					Text: p.Text,
+				})
+			}
+		case "input_image":
+			if src := dataURIToAnthropicImageSource(p.ImageURL); src != nil {
+				blocks = append(blocks, AnthropicContentBlock{
+					Type:   "image",
+					Source: src,
+				})
+			}
+		case "input_file":
+			if src := dataURIToAnthropicFileSource(p.FileData); src != nil {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:   "document",
 					Source: src,

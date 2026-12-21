@@ -839,6 +839,52 @@ func anthropicResponsesStreamTerminalState(stopReason string) (string, *Response
 	return "completed", nil
 }
 
+// ResponsesOutputsHaveVisibleProduct reports whether outputs contain at least
+// one item a downstream Responses client can consume as visible output (non-empty
+// message text/refusal, tool call, web search, etc.). Reasoning items alone do
+// not count even when carrying encrypted_content or summary text.
+func ResponsesOutputsHaveVisibleProduct(outputs []ResponsesOutput) bool {
+	for _, item := range outputs {
+		switch strings.TrimSpace(item.Type) {
+		case "reasoning":
+			continue
+		case "message":
+			for _, part := range item.Content {
+				switch strings.TrimSpace(part.Type) {
+				case "output_text", "text":
+					if strings.TrimSpace(part.Text) != "" {
+						return true
+					}
+				case "refusal":
+					if strings.TrimSpace(part.Refusal) != "" {
+						return true
+					}
+				default:
+					return true
+				}
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// ResponsesOutputIsReasoningOnly reports whether outputs consist solely of one
+// or more reasoning items with no visible message text or tool call.
+func ResponsesOutputIsReasoningOnly(outputs []ResponsesOutput) bool {
+	if len(outputs) == 0 {
+		return false
+	}
+	hasReasoning := false
+	for _, item := range outputs {
+		if strings.TrimSpace(item.Type) == "reasoning" {
+			hasReasoning = true
+		}
+	}
+	return hasReasoning && !ResponsesOutputsHaveVisibleProduct(outputs)
+}
+
 // seedToolArguments normalizes a tool_use content block's inline input into a
 // seed for the streaming converter. Empty, absent and no-argument payloads
 // return "" so the existing "{}" fallback still applies and no empty delta is
@@ -855,6 +901,38 @@ func seedToolArguments(input json.RawMessage) string {
 func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	if state.CurrentItemType == "" {
 		return nil
+	}
+
+	var events []ResponsesStreamEvent
+	if state.CurrentItemType == "message" && state.textPartOpen {
+		text := state.TextAccum
+		state.TextAccum = ""
+		state.textAccumBuffer = nil
+		annotations := state.CurrentAnnotations
+		state.CurrentAnnotations = nil
+		state.textPartOpen = false
+		contentIndex := state.ContentIndex
+		part := ResponsesContentPart{
+			Type:        "output_text",
+			Text:        text,
+			Annotations: annotations,
+		}
+		state.CurrentContent = append(state.CurrentContent, part)
+		state.ContentIndex++
+		events = append(events,
+			makeResponsesEvent(state, "response.output_text.done", &ResponsesStreamEvent{
+				OutputIndex:  state.OutputIndex,
+				ContentIndex: contentIndex,
+				ItemID:       state.CurrentItemID,
+				Text:         text,
+			}),
+			makeResponsesEvent(state, "response.content_part.done", &ResponsesStreamEvent{
+				OutputIndex:  state.OutputIndex,
+				ContentIndex: contentIndex,
+				ItemID:       state.CurrentItemID,
+				Part:         &part,
+			}),
+		)
 	}
 
 	// Assemble the full item: both output_item.done and response.completed must
@@ -908,10 +986,11 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 	state.OutputIndex++
 	state.ContentIndex = 0
 
-	return []ResponsesStreamEvent{makeResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
+	events = append(events, makeResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
 		OutputIndex: state.OutputIndex - 1, // Use the index before increment
 		Item:        &item,
-	})}
+	}))
+	return events
 }
 
 func makeResponsesCreatedEvent(state *AnthropicEventToResponsesState) ResponsesStreamEvent {

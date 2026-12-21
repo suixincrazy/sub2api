@@ -512,3 +512,73 @@ func TestAnthropicEventToResponses_AppendTextAnnotationsAfterTextBlockStop(t *te
 		t.Fatalf("completed output annotations = %+v, want https://go.dev/", anns)
 	}
 }
+
+func TestResponsesOutputIsReasoningOnly(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		outputs []ResponsesOutput
+		want    bool
+	}{
+		{
+			name:    "empty_outputs",
+			outputs: nil,
+			want:    false,
+		},
+		{
+			name: "single_reasoning_item",
+			outputs: []ResponsesOutput{
+				{Type: "reasoning", EncryptedContent: "anthropic-thinking-v1:abc"},
+			},
+			want: true,
+		},
+		{
+			name: "reasoning_plus_whitespace_message",
+			outputs: []ResponsesOutput{
+				{Type: "reasoning", Summary: []ResponsesSummary{{Type: "summary_text", Text: "thinking"}}},
+				{Type: "message", Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: "  \n\t "}}},
+			},
+			want: true,
+		},
+		{
+			name: "reasoning_plus_visible_text",
+			outputs: []ResponsesOutput{
+				{Type: "reasoning"},
+				{Type: "message", Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: "done"}}},
+			},
+			want: false,
+		},
+		{
+			name: "reasoning_plus_refusal",
+			outputs: []ResponsesOutput{
+				{Type: "reasoning"},
+				{Type: "message", Role: "assistant", Content: []ResponsesContentPart{{Type: "refusal", Refusal: "cannot comply"}}},
+			},
+			want: false,
+		},
+		{
+			name: "reasoning_plus_function_call",
+			outputs: []ResponsesOutput{
+				{Type: "reasoning"},
+				{Type: "function_call", CallID: "call_1", Name: "exec", Arguments: "{}"},
+			},
+			want: false,
+		},
+		{
+			name: "visible_text_only",
+			outputs: []ResponsesOutput{
+				{Type: "message", Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: "hello"}}},
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResponsesOutputIsReasoningOnly(tc.outputs); got != tc.want {
+				t.Fatalf("ResponsesOutputIsReasoningOnly(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

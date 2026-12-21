@@ -210,7 +210,8 @@ func TestCompositePoolResponsesAutomationRunAfterSignedReasoning(t *testing.T) {
 	last := msgs[len(msgs)-1]
 	require.Equal(t, "user", last.Get("role").String())
 	require.Contains(t, last.Get("content").String(), "Report sample A")
-	require.Contains(t, gjson.GetBytes(calls[0].Body, "system").String(), "heartbeat rules")
+	require.Contains(t, last.Get("content").String(), "heartbeat rules")
+	require.Empty(t, gjson.GetBytes(calls[0].Body, "system").String())
 	require.Contains(t, string(calls[0].Body), "sample result")
 	require.Contains(t, string(calls[0].Body), "test-signature")
 	require.Equal(t, "xhigh", gjson.GetBytes(calls[0].Body, "output_config.effort").String())

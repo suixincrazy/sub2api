@@ -699,3 +699,312 @@ func TestHandleResponsesBufferedStreamingResponse_ThinkingTokensBecomeReasoningT
 	require.Equal(t, int64(120), gjson.Get(rec.Body.String(), "usage.output_tokens").Int())
 	require.Equal(t, int64(40), gjson.Get(rec.Body.String(), "usage.output_tokens_details.reasoning_tokens").Int())
 }
+
+func TestHandleResponsesStreamingResponse_TruncatedFinalizeRestoresCustomNamespacedTool(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	// Upstream sends message_delta(stop_reason="tool_use") and closes EOF without
+	// message_stop so FinalizeAnthropicResponsesStream generates the closing
+	// output_item.done and response.completed frames.
+	streamWithoutMessageStop := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_trunc","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_exec_1","name":"functions__exec","input":{}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"input\":\"ls -la\"}"}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":15}}`,
+		``,
+	}, "\n")
+
+	mapping := apicompat.ResponsesClientToolMapping{
+		CustomTools: map[string]bool{
+			"functions__exec": true,
+		},
+		NamespaceTools: map[string]apicompat.ResponsesNamespaceName{
+			"functions__exec": {Namespace: "functions", Name: "exec"},
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_trunc_tool"}},
+		Body:   io.NopCloser(strings.NewReader(streamWithoutMessageStop)),
+	}
+
+	_, err := (&GatewayService{}).handleResponsesStreamingResponse(resp, c, "gpt-6-astra", "gemini-4-neon-cc-format", nil, time.Now(), mapping)
+	require.NoError(t, err)
+
+	wire := rec.Body.String()
+	require.NotContains(t, wire, "functions__exec")
+	var completed, itemDone gjson.Result
+	var seqs []int64
+	for _, line := range strings.Split(wire, "\n") {
+		if payload, ok := strings.CutPrefix(line, "data: "); ok {
+			parsed := gjson.Parse(payload)
+			seqs = append(seqs, parsed.Get("sequence_number").Int())
+			switch parsed.Get("type").String() {
+			case "response.output_item.done":
+				itemDone = parsed.Get("item")
+			case "response.completed":
+				completed = parsed.Get("response")
+			}
+		}
+	}
+	require.True(t, itemDone.Exists(), "expected response.output_item.done event")
+	require.Equal(t, "custom_tool_call", itemDone.Get("type").String())
+	require.Equal(t, "functions", itemDone.Get("namespace").String())
+	require.Equal(t, "exec", itemDone.Get("name").String())
+	require.Equal(t, "ls -la", itemDone.Get("input").String())
+
+	require.True(t, completed.Exists(), "expected response.completed event")
+	call := completed.Get("output.0")
+	require.Equal(t, "custom_tool_call", call.Get("type").String())
+	require.Equal(t, "functions", call.Get("namespace").String())
+	require.Equal(t, "exec", call.Get("name").String())
+	require.Equal(t, "ls -la", call.Get("input").String())
+	for i, seq := range seqs {
+		require.Equal(t, int64(i), seq, "sequence_number must stay contiguous")
+	}
+}
+
+func reasoningOnlyAnthropicSSE(stopReason string, includeMessageStop bool) string {
+	lines := []string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_reason_only","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","stop_reason":null,"usage":{"input_tokens":500,"output_tokens":1}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"planning next command"}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-opaque"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"` + stopReason + `"},"usage":{"output_tokens":155,"output_tokens_details":{"thinking_tokens":155}}}`,
+		``,
+	}
+	if includeMessageStop {
+		lines = append(lines, `event: message_stop`, `data: {"type":"message_stop"}`, ``)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestForwardAsResponses_ReasoningOnlyCompletionTriggersFailureOrFailover(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name               string
+		stream             bool
+		stopReason         string
+		includeMessageStop bool
+		wantFailover       bool
+		wantIncomplete     bool
+	}{
+		{name: "stream_end_turn", stream: true, stopReason: "end_turn", includeMessageStop: true},
+		{name: "stream_truncated_no_message_stop", stream: true, stopReason: "end_turn", includeMessageStop: false},
+		{name: "buffered_end_turn_failover", stream: false, stopReason: "end_turn", includeMessageStop: true, wantFailover: true},
+		{name: "stream_max_tokens_stays_incomplete", stream: true, stopReason: "max_tokens", includeMessageStop: true, wantIncomplete: true},
+		{name: "buffered_max_tokens_stays_incomplete", stream: false, stopReason: "max_tokens", includeMessageStop: true, wantIncomplete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			reqBody := `{"model":"public-model","stream":false,"input":"continue"}`
+			if tc.stream {
+				reqBody = `{"model":"public-model","stream":true,"input":"continue"}`
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+
+			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"x-request-id": []string{"rid_reason_only"}},
+				Body:       io.NopCloser(strings.NewReader(reasoningOnlyAnthropicSSE(tc.stopReason, tc.includeMessageStop))),
+			}}
+			svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{ID: 1, Name: "anthropic-relay", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				"api_key": "fixture-key", "model_mapping": map[string]any{"public-model": "gemini-4-neon-cc-format"},
+			}}
+
+			result, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), nil)
+
+			if tc.wantIncomplete {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				if tc.stream {
+					require.Contains(t, rec.Body.String(), `"type":"response.incomplete"`)
+					require.NotContains(t, rec.Body.String(), `"type":"response.failed"`)
+				} else {
+					require.Equal(t, "incomplete", gjson.Get(rec.Body.String(), "status").String())
+				}
+				return
+			}
+
+			if tc.wantFailover {
+				require.Error(t, err)
+				require.Nil(t, result)
+				var failoverErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+				require.True(t, failoverErr.RequestScopedTransient)
+				require.False(t, failoverErr.RetryableOnSameAccount)
+				require.Empty(t, rec.Body.String(), "buffered failover must not write HTTP 200 body")
+				return
+			}
+
+			// Streaming reasoning-only after response.created already started:
+			// emit response.failed (not response.completed), contiguous sequence numbers,
+			// mark response committed, release sticky session, and preserve observed usage.
+			require.Error(t, err)
+			require.True(t, IsAntigravityCompatCommittedNoContent(err), "committed streaming reasoning-only must allow sticky release")
+			require.NotNil(t, result)
+			require.Equal(t, 155, result.Usage.OutputTokens)
+			require.True(t, IsResponseCommitted(c))
+
+			wire := rec.Body.String()
+			require.NotContains(t, wire, `"type":"response.completed"`)
+			require.Equal(t, 1, strings.Count(wire, "event: response.failed\n"))
+
+			var seqs []int64
+			var createdID string
+			var failedEvt gjson.Result
+			for _, line := range strings.Split(wire, "\n") {
+				if payload, ok := strings.CutPrefix(line, "data: "); ok {
+					parsed := gjson.Parse(payload)
+					seqs = append(seqs, parsed.Get("sequence_number").Int())
+					switch parsed.Get("type").String() {
+					case "response.created":
+						createdID = parsed.Get("response.id").String()
+					case "response.failed":
+						failedEvt = parsed
+					}
+				}
+			}
+			require.True(t, failedEvt.Exists())
+			require.NotEmpty(t, createdID)
+			require.Equal(t, createdID, failedEvt.Get("response.id").String())
+			require.Equal(t, "failed", failedEvt.Get("response.status").String())
+			require.Equal(t, "server_error", failedEvt.Get("response.error.code").String())
+			require.NotEmpty(t, seqs)
+			for i, seq := range seqs {
+				require.Equal(t, int64(i), seq, "sequence_number must stay contiguous")
+			}
+		})
+	}
+}
+
+func TestHandleResponsesStreamingResponse_TruncatedOpenTextAfterThinkingStaysCompleted(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	// Thinking block closes, text block streams visible text, then upstream sends
+	// message_delta + EOF without content_block_stop or message_stop.
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_open_text","type":"message","role":"assistant","content":[],"model":"gemini-4-neon-cc-format","stop_reason":null,"usage":{"input_tokens":100,"output_tokens":1}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thinking"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"visible answer"}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}`,
+		``,
+	}, "\n")
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_open_text"}},
+		Body:   io.NopCloser(strings.NewReader(sse)),
+	}
+
+	result, err := (&GatewayService{}).handleResponsesStreamingResponse(resp, c, "gpt-6-astra", "gemini-4-neon-cc-format", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	wire := rec.Body.String()
+	require.NotContains(t, wire, `"type":"response.failed"`)
+	require.Contains(t, wire, `"type":"response.output_text.done"`)
+	require.Contains(t, wire, `"type":"response.content_part.done"`)
+	var completed gjson.Result
+	for _, line := range strings.Split(wire, "\n") {
+		if payload, ok := strings.CutPrefix(line, "data: "); ok && gjson.Get(payload, "type").String() == "response.completed" {
+			completed = gjson.Get(payload, "response")
+		}
+	}
+	require.True(t, completed.Exists(), "expected response.completed")
+	require.Equal(t, "visible answer", completed.Get("output.1.content.0.text").String())
+}
+
+func TestForwardAsResponses_BufferedNonPreserveRedactedThinkingTriggersFailover(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_redacted","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"usage":{"input_tokens":50,"output_tokens":1}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque-redacted"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := `{"model":"claude-sonnet-4-5","stream":false,"input":"continue"}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+
+	upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"x-request-id": []string{"rid_redacted_only"}},
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	}}
+	svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{ID: 14, Name: "claude-sonnet", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "fixture-key",
+	}}
+
+	result, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(reqBody), nil)
+	require.Error(t, err)
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.True(t, failoverErr.RequestScopedTransient)
+	require.Empty(t, rec.Body.String())
+}

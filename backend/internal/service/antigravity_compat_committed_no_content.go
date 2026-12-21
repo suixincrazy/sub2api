@@ -25,7 +25,11 @@ func (e *antigravityCompatCommittedNoContentError) Error() string { return e.msg
 // that committed its response and then produced no content.
 func IsAntigravityCompatCommittedNoContent(err error) bool {
 	var target *antigravityCompatCommittedNoContentError
-	return errors.As(err, &target)
+	if errors.As(err, &target) {
+		return true
+	}
+	var reasoningOnly *anthropicResponsesReasoningOnlyError
+	return errors.As(err, &reasoningOnly) && reasoningOnly.clientOutputStarted
 }
 
 // ReleaseStickySessionAfterCommittedNoContent removes the session's sticky

@@ -292,6 +292,25 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
 	}
 
+	var reasoningOnlyErr *anthropicResponsesReasoningOnlyError
+	if errors.As(handleErr, &reasoningOnlyErr) {
+		logger.L().Warn("forward_as_responses: upstream completed with reasoning only and no visible output",
+			zap.Int64("account_id", account.ID),
+			zap.String("original_model", originalModel),
+			zap.String("mapped_model", mappedModel),
+			zap.String("request_id", reasoningOnlyErr.requestID),
+			zap.String("stop_reason", reasoningOnlyErr.stopReason),
+			zap.Int("output_tokens", reasoningOnlyErr.outputTokens),
+			zap.Int("reasoning_tokens", reasoningOnlyErr.reasoningTokens),
+			zap.Int("output_items", reasoningOnlyErr.outputItems),
+			zap.Bool("client_stream", clientStream),
+			zap.Bool("client_output_started", reasoningOnlyErr.clientOutputStarted),
+		)
+		if !reasoningOnlyErr.clientOutputStarted {
+			return nil, newAnthropicResponsesReasoningOnlyFailoverError(c, account, reasoningOnlyErr.requestID, reasoningOnlyErr.stopReason)
+		}
+	}
+
 	return result, handleErr
 }
 
@@ -758,6 +777,21 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	responsesResp.Model = originalModel // Use original model name
 
+	if isAnthropicBufferedReasoningOnlyCompletion(finalResp, responsesResp) {
+		reasoningTokens := usage.thinkingTokens
+		if reasoningTokens == 0 && responsesResp.Usage != nil && responsesResp.Usage.OutputTokensDetails != nil {
+			reasoningTokens = responsesResp.Usage.OutputTokensDetails.ReasoningTokens
+		}
+		return nil, &anthropicResponsesReasoningOnlyError{
+			stopReason:          apicompat.AnthropicStopReasonString(finalResp.StopReason),
+			requestID:           requestID,
+			outputTokens:        usage.OutputTokens,
+			reasoningTokens:     reasoningTokens,
+			outputItems:         len(responsesResp.Output),
+			clientOutputStarted: false,
+		}
+	}
+
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
@@ -848,6 +882,48 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 	}
 
+	reasoningOnlyEmpty := false
+	emitResponsesEvents := func(events []apicompat.ResponsesStreamEvent) {
+		wrote := false
+		for _, evt := range events {
+			if evt.Type == "response.completed" && isAnthropicResponsesReasoningOnlyCompletion(evt.Response) {
+				reasoningOnlyEmpty = true
+				if state.SequenceNumber > 0 {
+					state.SequenceNumber--
+				}
+				break
+			}
+			payload, err := json.Marshal(evt)
+			if err != nil {
+				logger.L().Warn("forward_as_responses stream: failed to marshal event",
+					zap.Error(err),
+					zap.String("request_id", requestID),
+				)
+				continue
+			}
+			payload = reverseToolNamesIfPresent(c, payload)
+			payloads, _, err := clientToolRestorer.RestoreEvent(payload)
+			if err != nil {
+				logger.L().Warn("forward_as_responses stream: failed to restore client tools",
+					zap.Error(err),
+					zap.String("request_id", requestID),
+				)
+				continue
+			}
+			for _, restored := range payloads {
+				eventType := gjson.GetBytes(restored, "type").String()
+				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
+					stream.markClientDisconnected()
+					return
+				}
+				wrote = true
+			}
+		}
+		if wrote {
+			c.Writer.Flush()
+		}
+	}
+
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
 		if firstChunk {
@@ -876,35 +952,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 		// Convert to Responses events
 		events := apicompat.AnthropicEventToResponsesEvents(event, state)
-		for _, evt := range events {
-			payload, err := json.Marshal(evt)
-			if err != nil {
-				logger.L().Warn("forward_as_responses stream: failed to marshal event",
-					zap.Error(err),
-					zap.String("request_id", requestID),
-				)
-				continue
-			}
-			payload = reverseToolNamesIfPresent(c, payload)
-			payloads, _, err := clientToolRestorer.RestoreEvent(payload)
-			if err != nil {
-				logger.L().Warn("forward_as_responses stream: failed to restore client tools",
-					zap.Error(err),
-					zap.String("request_id", requestID),
-				)
-				continue
-			}
-			for _, restored := range payloads {
-				eventType := gjson.GetBytes(restored, "type").String()
-				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
-					stream.markClientDisconnected()
-					return
-				}
-			}
-		}
-		if len(events) > 0 {
-			c.Writer.Flush()
-		}
+		emitResponsesEvents(events)
 	}
 
 	finalizeStream := func() (*ForwardResult, error) {
@@ -919,16 +967,34 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if stream.clientDisconnected {
 			return resultWithUsage(), nil
 		}
-		if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
-			for _, evt := range finalEvents {
-				sse, err := apicompat.ResponsesEventToSSE(evt)
-				if err != nil {
-					continue
-				}
-				out := reverseToolNamesIfPresentString(c, sse)
-				fmt.Fprint(c.Writer, out) //nolint:errcheck
+		if !reasoningOnlyEmpty {
+			if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
+				emitResponsesEvents(finalEvents)
 			}
-			c.Writer.Flush()
+		}
+		if reasoningOnlyEmpty {
+			clientOutputStarted := c.Writer.Size() != writerSizeBeforeStream
+			reasoningErr := &anthropicResponsesReasoningOnlyError{
+				stopReason:          state.StopReason,
+				requestID:           requestID,
+				outputTokens:        usage.OutputTokens,
+				reasoningTokens:     state.ReasoningTokens,
+				outputItems:         len(state.Outputs),
+				clientOutputStarted: clientOutputStarted,
+			}
+			if clientOutputStarted {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, &anthropicCompatStreamFailure{
+					err:     reasoningErr,
+					errType: "server_error",
+					message: anthropicResponsesReasoningOnlyMessage,
+				})
+				res := resultWithUsage()
+				if !res.Usage.hasObservedTokens() {
+					return nil, reasoningErr
+				}
+				return res, reasoningErr
+			}
+			return nil, reasoningErr
 		}
 		return resultWithUsage(), nil
 	}
@@ -970,6 +1036,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			if stream.upstreamErrType != "" {
 				break
 			}
+			if event.Type == "message_stop" {
+				flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+			}
 			processEvent(&event)
 		}
 		if stream.upstreamErrType != "" {
@@ -992,6 +1061,96 @@ func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
 		return json.RawMessage(fragment)
 	}
 	return json.RawMessage(string(existing) + fragment)
+}
+
+const anthropicResponsesReasoningOnlyMessage = "Upstream completed with reasoning only and no visible output"
+
+type anthropicResponsesReasoningOnlyError struct {
+	stopReason          string
+	requestID           string
+	outputTokens        int
+	reasoningTokens     int
+	outputItems         int
+	clientOutputStarted bool
+}
+
+func (e *anthropicResponsesReasoningOnlyError) Error() string {
+	if e == nil {
+		return anthropicResponsesReasoningOnlyMessage
+	}
+	if strings.TrimSpace(e.stopReason) != "" {
+		return fmt.Sprintf("%s (stop_reason=%s)", anthropicResponsesReasoningOnlyMessage, e.stopReason)
+	}
+	return anthropicResponsesReasoningOnlyMessage
+}
+
+func isAnthropicResponsesReasoningOnlyCompletion(resp *apicompat.ResponsesResponse) bool {
+	if resp == nil || resp.Status != "completed" {
+		return false
+	}
+	return apicompat.ResponsesOutputIsReasoningOnly(resp.Output)
+}
+
+func isAnthropicBufferedReasoningOnlyCompletion(finalResp *apicompat.AnthropicResponse, resp *apicompat.ResponsesResponse) bool {
+	if resp == nil || resp.Status != "completed" {
+		return false
+	}
+	if apicompat.ResponsesOutputIsReasoningOnly(resp.Output) {
+		return true
+	}
+	if finalResp == nil || apicompat.ResponsesOutputsHaveVisibleProduct(resp.Output) {
+		return false
+	}
+	for _, block := range finalResp.Content {
+		if block.Type == "thinking" || block.Type == "redacted_thinking" {
+			return true
+		}
+	}
+	return false
+}
+
+func newAnthropicResponsesReasoningOnlyFailoverError(c *gin.Context, account *Account, upstreamRequestID, stopReason string) *UpstreamFailoverError {
+	accountID := int64(0)
+	accountName := ""
+	platform := PlatformAnthropic
+	if account != nil {
+		accountID = account.ID
+		accountName = account.Name
+		platform = account.Platform
+	}
+	msg := anthropicResponsesReasoningOnlyMessage
+	if strings.TrimSpace(stopReason) != "" {
+		msg = fmt.Sprintf("%s (stop_reason=%s)", anthropicResponsesReasoningOnlyMessage, stopReason)
+	}
+	setOpsUpstreamError(c, http.StatusBadGateway, msg, "")
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           platform,
+		AccountID:          accountID,
+		AccountName:        accountName,
+		UpstreamStatusCode: http.StatusBadGateway,
+		UpstreamRequestID:  upstreamRequestID,
+		Kind:               "failover",
+		Message:            msg,
+	})
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    "upstream_error",
+			"code":    "reasoning_only_empty_completion",
+			"message": msg,
+		},
+	})
+	headers := http.Header{}
+	if strings.TrimSpace(upstreamRequestID) != "" {
+		headers.Set("x-request-id", strings.TrimSpace(upstreamRequestID))
+	}
+	return &UpstreamFailoverError{
+		StatusCode:             http.StatusBadGateway,
+		ResponseBody:           body,
+		ResponseHeaders:        headers,
+		RequestScopedTransient: true,
+	}
 }
 
 const geminiModelTurnError = "Requests ending with a model turn are not supported."
