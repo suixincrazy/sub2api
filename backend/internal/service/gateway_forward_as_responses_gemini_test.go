@@ -64,6 +64,99 @@ func forwardGeminiRelay(t *testing.T, body []byte) (string, []byte, *ForwardResu
 	return rec.Body.String(), upstream.lastBody, result
 }
 
+const codexCustomToolRequest = `{"model":"public-model","input":[
+		{"type":"additional_tools","tools":[
+			{"type":"namespace","name":"functions","tools":[
+				{"type":"custom","name":"exec","description":"Run JavaScript","format":{"type":"grammar"}},
+				{"type":"function","name":"wait","parameters":{"type":"object"}}]},
+			{"type":"namespace","name":"mcp__cua_repl","tools":[
+				{"type":"function","name":"js","parameters":{"type":"object"}}]}]},
+		{"role":"user","content":"Read the fixture"}]}`
+
+func TestResponsesNamespacedCustomToolDeclaration(t *testing.T) {
+	_, sent, _ := forwardGeminiRelay(t, []byte(codexCustomToolRequest))
+	require.ElementsMatch(t, []string{"functions__exec", "functions__wait", "mcp__cua_repl__js"},
+		gjson.GetBytes(sent, "tools.#.name").Value())
+	require.Equal(t, "string", gjson.GetBytes(sent, "tools.0.input_schema.properties.input.type").Str)
+}
+
+func TestGeminiResponsesNamespacedCustomTool(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			upstream := &gemini5MDFixUpstreamStub{respond: func(idx int, _ *http.Request, _ []byte) *http.Response {
+				body := `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"functions__exec","args":{"input":"text(42)"}}}]},"finishReason":"STOP"}]}`
+				contentType := "application/json"
+				if idx != 0 {
+					body = `{"candidates":[{"content":{"role":"model","parts":[{"text":"42"}]},"finishReason":"STOP"}]}`
+				} else if stream {
+					body, contentType = "data: "+body+"\n\n", "text/event-stream"
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body))}
+			}}
+			svc := newGemini5MDTestService(upstream, &geminiResponsesStateMemoryCache{})
+			account := newGemini5MDTestAccount()
+			account.Credentials["model_mapping"] = map[string]any{"public-model": "gemini-4-neon"}
+			send := func(body string) string {
+				c, rec := newAntigravityCompatContext(http.MethodPost, "/v1/responses", []byte(body))
+				SetOpenAIHTTPResponseOwner(c, 70, 700)
+				_, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(body))
+				require.NoError(t, err)
+				return rec.Body.String()
+			}
+			wire := send(fmt.Sprintf(`{"stream":%t,`, stream) + codexCustomToolRequest[1:])
+			require.Contains(t, gjson.GetBytes(upstream.capturedBody[0], "tools.0.functionDeclarations.#.name").Value(), "functions__exec")
+			response := gjson.Parse(wire)
+			if stream {
+				require.Contains(t, wire, "response.custom_tool_call_input.done")
+				for _, line := range strings.Split(wire, "\n") {
+					if payload, ok := strings.CutPrefix(line, "data: "); ok && gjson.Get(payload, "type").Str == "response.completed" {
+						response = gjson.Get(payload, "response")
+					}
+				}
+			}
+			call := response.Get("output.0")
+			require.Equal(t, "custom_tool_call", call.Get("type").Str)
+			require.Equal(t, "functions", call.Get("namespace").Str)
+			require.Equal(t, "exec", call.Get("name").Str)
+			require.Equal(t, "text(42)", call.Get("input").Str)
+			next := fmt.Sprintf(`{"model":"public-model","previous_response_id":%q,"input":[{"type":"custom_tool_call_output","call_id":%q,"output":"42"}]}`,
+				response.Get("id").Str, call.Get("call_id").Str)
+			require.Equal(t, "42", gjson.Get(send(next), "output.0.content.0.text").Str)
+			history := gjson.GetBytes(upstream.capturedBody[1], "contents")
+			require.Equal(t, "functions__exec", history.Get("1.parts.0.functionCall.name").Str)
+			require.Equal(t, "text(42)", history.Get("1.parts.0.functionCall.args.input").Str)
+			require.Equal(t, "functions__exec", history.Get("2.parts.0.functionResponse.name").Str)
+		})
+	}
+}
+
+func TestGeminiResponsesMappedEffort(t *testing.T) {
+	for _, tc := range []struct{ fields, want string }{
+		{`"reasoning":{"effort":"xhigh"},"input":"hello"`, "xhigh"},
+		{`"reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"medium"}},{"role":"user","content":"hello"}]`, "medium"},
+		{`"reasoning_effort":"max","input":"hello"`, "max"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)),
+			}}}
+			account := newGemini5MDTestAccount()
+			account.Credentials["model_mapping"] = map[string]any{"public-model": "gemini-4-neon", "gemini-4-neon": "unexpected-second-mapping"}
+			body := []byte(`{"model":"public-model","max_output_tokens":2048,` + tc.fields + "}")
+			c, rec := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+			result, err := newGemini5MDTestService(upstream, nil).ForwardAsResponses(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.Equal(t, "public-model", gjson.Get(rec.Body.String(), "model").Str)
+			require.Equal(t, "gemini-4-neon", result.UpstreamModel)
+			cfg := gjson.GetBytes(upstream.requestBodies[0], "generationConfig")
+			require.Equal(t, tc.want, cfg.Get("thinkingConfig.thinkingLevel").Str)
+			require.Equal(t, tc.want, optionalStringValue(result.ReasoningEffort))
+			require.Equal(t, int64(2048), cfg.Get("maxOutputTokens").Int())
+		})
+	}
+}
+
 func TestGeminiMessagesResponsesToolContinuation(t *testing.T) {
 	const body = `{"model":"public-model","stream":%t,"input":[
 		{"type":"additional_tools","tools":[{"type":"namespace","name":"mcp__test","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}]},

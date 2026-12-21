@@ -24,6 +24,12 @@ func AdaptResponsesClientTools(req map[string]any) (ResponsesClientToolMapping, 
 	return adaptResponsesClientTools(req, false)
 }
 
+// AdaptResponsesClientToolsWithCustomNamespaces also maps freeform children
+// such as functions.exec for upstreams that require function declarations.
+func AdaptResponsesClientToolsWithCustomNamespaces(req map[string]any) (ResponsesClientToolMapping, bool, error) {
+	return adaptResponsesClientTools(req, true)
+}
+
 // AdaptDeepSeekClientTools also lowers freeform children of Codex namespaces.
 func AdaptDeepSeekClientTools(req map[string]any, inherited ResponsesClientToolMapping, lowered []any) (ResponsesClientToolMapping, bool, error) {
 	if _, present := req["tools"]; !present {
@@ -32,7 +38,7 @@ func AdaptDeepSeekClientTools(req map[string]any, inherited ResponsesClientToolM
 		}
 		req["tools"] = restoreInheritedResponsesClientToolDeclarations(lowered, inherited)
 	}
-	return adaptResponsesClientTools(req, true)
+	return AdaptResponsesClientToolsWithCustomNamespaces(req)
 }
 
 func adaptResponsesClientTools(req map[string]any, includeCustom bool) (ResponsesClientToolMapping, bool, error) {

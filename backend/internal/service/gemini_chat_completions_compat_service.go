@@ -61,6 +61,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 	if err != nil {
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
+	anthropicReq.Model = geminiOpenAIUpstreamModel(account, anthropicReq.Model)
 	anthropicReq.Stream = clientStream
 
 	claudeBody, err := json.Marshal(anthropicReq)
@@ -80,6 +81,13 @@ func (s *GeminiMessagesCompatService) writeGeminiOpenAIError(c *gin.Context, pro
 		return s.writeGeminiResponsesError(c, status, errType, errType, "", message)
 	}
 	return s.writeChatCompletionsError(c, status, errType, message)
+}
+
+func geminiOpenAIUpstreamModel(account *Account, model string) string {
+	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
+		return account.GetMappedModel(model)
+	}
+	return model
 }
 
 func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
@@ -104,15 +112,12 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	}
 
 	mappedModel := req.Model
-	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
-		mappedModel = account.GetMappedModel(req.Model)
-	}
 
 	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody, mappedModel)
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
-	if geminiImageGenerationDenied(c, geminiReq, originalModel, req.Model, mappedModel) {
+	if geminiImageGenerationDenied(c, geminiReq, originalModel, mappedModel) {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}
 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)

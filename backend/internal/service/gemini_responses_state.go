@@ -365,29 +365,22 @@ func responsesOutputToInputItems(outputs []apicompat.ResponsesOutput) []json.Raw
 			if err == nil {
 				items = append(items, raw)
 			}
-		case "function_call":
+		case "function_call", "custom_tool_call":
 			item := map[string]any{
-				"type":      "function_call",
-				"id":        out.ID,
-				"call_id":   out.CallID,
-				"name":      out.Name,
-				"arguments": out.Arguments,
+				"type":    out.Type,
+				"id":      out.ID,
+				"call_id": out.CallID,
+				"name":    out.Name,
+			}
+			if out.Type == "custom_tool_call" {
+				item["input"] = out.Input
+			} else {
+				item["arguments"] = out.Arguments
 			}
 			if out.Namespace != "" {
 				item["namespace"] = out.Namespace
 			}
 			raw, err := json.Marshal(item)
-			if err == nil {
-				items = append(items, raw)
-			}
-		case "custom_tool_call":
-			raw, err := json.Marshal(map[string]any{
-				"type":    "custom_tool_call",
-				"id":      out.ID,
-				"call_id": out.CallID,
-				"name":    out.Name,
-				"input":   out.Input,
-			})
 			if err == nil {
 				items = append(items, raw)
 			}

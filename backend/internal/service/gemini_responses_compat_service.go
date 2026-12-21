@@ -84,6 +84,10 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
 
+	// Resolve aliases before the Messages bridge applies its model-specific
+	// thinking conversion (in particular Neon distinguishes xhigh from max).
+	applyResponsesTurnEffort(&responsesReq, adaptedBody)
+	responsesReq.Model = geminiOpenAIUpstreamModel(account, originalModel)
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())

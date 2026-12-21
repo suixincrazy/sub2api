@@ -115,19 +115,8 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
+	applyResponsesTurnEffort(&responsesReq, adaptedBody)
 	responsesReq.Model = mappedModel
-	// Codex can pin the top-level effort for prompt caching. Fold the active
-	// (already policy-adjusted) turn into Messages before dropping input items.
-	_, effort := latestResponsesInputEffort(adaptedBody, recognizedResponsesEffort(originalModel))
-	if effort == "" && (responsesReq.Reasoning == nil || responsesReq.Reasoning.Effort == "") {
-		effort = gjson.GetBytes(adaptedBody, "reasoning_effort").Str
-	}
-	if normalized := normalizeReasoningEffortMappingSource(effort); normalized != "" {
-		if responsesReq.Reasoning == nil {
-			responsesReq.Reasoning = &apicompat.ResponsesReasoning{}
-		}
-		responsesReq.Reasoning.Effort = normalized
-	}
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
 	if err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -403,6 +392,21 @@ func (s *GatewayService) sendResponsesAsMessages(ctx context.Context, c *gin.Con
 	return resp, forwardedBody, nil
 }
 
+// Codex can pin the top-level effort for prompt caching. Read the active
+// (already policy-adjusted) turn before mapping the model or dropping input items.
+func applyResponsesTurnEffort(req *apicompat.ResponsesRequest, body []byte) {
+	_, effort := latestResponsesInputEffort(body, recognizedResponsesEffort(req.Model))
+	if effort == "" && (req.Reasoning == nil || req.Reasoning.Effort == "") {
+		effort = gjson.GetBytes(body, "reasoning_effort").Str
+	}
+	if normalized := normalizeReasoningEffortMappingSource(effort); normalized != "" {
+		if req.Reasoning == nil {
+			req.Reasoning = &apicompat.ResponsesReasoning{}
+		}
+		req.Reasoning.Effort = normalized
+	}
+}
+
 func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
@@ -415,7 +419,7 @@ func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.Respo
 		return body, apicompat.ResponsesClientToolMapping{}, err
 	}
 
-	mapping, changed, err := apicompat.AdaptResponsesClientTools(requestBody)
+	mapping, changed, err := apicompat.AdaptResponsesClientToolsWithCustomNamespaces(requestBody)
 	if err != nil {
 		return body, apicompat.ResponsesClientToolMapping{}, err
 	}
