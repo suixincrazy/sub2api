@@ -66,6 +66,37 @@ func TestNormalizeCodexAutomationBootstrapHeartbeat(t *testing.T) {
 	require.Equal(t, got, again)
 }
 
+const agentHeartbeat = `<heartbeat>
+  <automation_id>12345678-1234-4123-8123-123456789abc</automation_id>
+  <current_time_iso>2026-12-21T06:10:47.000Z</current_time_iso>
+  <instructions>Report sample A & B.</instructions>
+</heartbeat>`
+
+func TestNormalizeCodexAutomationRun(t *testing.T) {
+	item := `{"type":"function_call_output","namespace":"agent","name":"automation_run","output":` + mustJSON(t, agentHeartbeat) + `}`
+	for _, suffix := range []string{"", `,"call_id":""`} {
+		body := []byte(`{"input":[` + item[:len(item)-1] + suffix + `}]}`)
+		got, changed := normalizeCodexAutomationBootstrap(body)
+		require.True(t, changed)
+		require.Equal(t, "user", gjson.GetBytes(got, "input.0.role").String())
+		require.Equal(t, agentHeartbeat, gjson.GetBytes(got, "input.0.content.0.text").String())
+	}
+	for _, invalid := range []string{
+		strings.Replace(item, `"agent"`, `"other"`, 1),
+		strings.Replace(item, "automation_run", "browser_tabs", 1),
+		strings.Replace(item, "function_call_output", "custom_tool_call_output", 1),
+		strings.Replace(item, "current_time_iso", "invalid", 1),
+		strings.Replace(item, mustJSON(t, agentHeartbeat), `"plain text"`, 1),
+		item[:len(item)-1] + `,"call_id":null}`,
+		item[:len(item)-1] + `,"call_id":"call_1"}`,
+	} {
+		body := []byte(`{"input":[` + invalid + `]}`)
+		got, changed := normalizeCodexAutomationBootstrap(body)
+		require.False(t, changed, invalid)
+		require.Equal(t, body, got)
+	}
+}
+
 func TestNormalizeCodexAutomationBootstrapRejectsUnsafeShapes(t *testing.T) {
 	validOutput := codexAutomationBootstrap("wiki", "never", automationBootstrapPrompt)
 	tests := []struct {

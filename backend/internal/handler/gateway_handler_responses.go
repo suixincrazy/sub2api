@@ -78,6 +78,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 	}
 
+	// Preserve standalone Codex wakeups before tool pairing discards orphan results.
+	body, _ = normalizeCodexAutomationBootstrap(body)
+
 	// Extract model and stream using gjson (like OpenAI handler)
 	modelResult := gjson.GetBytes(body, "model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || modelResult.String() == "" {
@@ -115,9 +118,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	// 里的任何工具声明（含 Codex 被动 image_gen namespace）而关闭。生图意图
 	// 仅用于能力路由与图片计费；独立图片/视频端点才在利润门范围之外。
 	requestCtx, pricingAt := service.WithGatewayTokenRequestPricing(requestCtx)
-	// body 已在本函数开头用 gjson.ValidBytes 校验过，之后只经过 sjson 改写
-	// （applyOpenAIReasoningEffortPolicyForRequest），合法性保持，因此走跳过校验的
-	// 变体，避免对同一份字节再全量校验一次。
+	// 定时任务归一化和推理强度策略均保持 JSON 合法，无需重复全量校验。
 	if service.IsImageGenerationIntentForPlatformValidated("/v1/responses", reqModel, body, openAICompatibleRequestPlatform(c.Request.Context(), apiKey)) {
 		requestCtx = service.WithOpenAIImageGenerationIntent(requestCtx)
 	}

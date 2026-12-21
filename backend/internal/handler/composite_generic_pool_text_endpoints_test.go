@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -178,6 +179,89 @@ func TestCompositePoolResponsesAnthropicAccountUsesGenericConversion(t *testing.
 	require.Len(t, logs, 1)
 	require.Equal(t, 12, logs[0].InputTokens)
 	require.Equal(t, 5, logs[0].OutputTokens)
+}
+
+func TestCompositePoolResponsesAutomationRunAfterSignedReasoning(t *testing.T) {
+	const model = "gemini-4-neon-cc-format"
+	account := poolAnthropicAccount(42201, 41011, 0)
+	account.Credentials["model_mapping"] = map[string]any{"my-model": model}
+	h := newCompositePoolMessagesHarness(t, []*service.Account{account})
+	h.gwUpstream.respond = func(compositePoolUpstreamCall, int) *http.Response {
+		return anthropicMessagesSSEStreamResponse()
+	}
+	signed := apicompat.AnthropicToResponsesResponse(&apicompat.AnthropicResponse{
+		Model: model, Content: []apicompat.AnthropicContentBlock{{Type: "thinking", Thinking: "sample", Signature: "test-signature"}},
+	})
+	body := `{"model":"my-model","stream":true,"reasoning":{"effort":"xhigh"},"input":[
+		{"role":"user","content":"start"},
+		{"type":"function_call","name":"lookup","call_id":"call_1","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"sample result"},
+		{"type":"reasoning","encrypted_content":` + mustJSON(t, signed.Output[0].EncryptedContent) + `},
+		{"type":"function_call_output","namespace":"agent","name":"automation_run","output":` + mustJSON(t, agentHeartbeat) + `},
+		{"role":"developer","content":"heartbeat rules"}
+	]}`
+	c, rec := h.newRequest(t, "/v1/responses", body, service.PlatformAnthropic, service.PlatformKimi)
+	h.handler.Responses(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	calls := h.gwUpstream.snapshot()
+	require.Len(t, calls, 1)
+	msgs := gjson.GetBytes(calls[0].Body, "messages").Array()
+	require.NotEmpty(t, msgs)
+	last := msgs[len(msgs)-1]
+	require.Equal(t, "user", last.Get("role").String())
+	require.Contains(t, last.Get("content").String(), "Report sample A")
+	require.Contains(t, gjson.GetBytes(calls[0].Body, "system").String(), "heartbeat rules")
+	require.Contains(t, string(calls[0].Body), "sample result")
+	require.Contains(t, string(calls[0].Body), "test-signature")
+	require.Equal(t, "xhigh", gjson.GetBytes(calls[0].Body, "output_config.effort").String())
+}
+
+func TestCompositePoolResponsesGeminiModelTurnError(t *testing.T) {
+	const msg = "Requests ending with a model turn are not supported."
+	const raw = `{"error":{"message":"` + msg + `","code":400,"status":"INVALID_ARGUMENT"}}`
+	event := "event: error\ndata: " + `{"type":"error","error":{"type":"api_error","message":` + mustJSON(t, "Upstream HTTP 400: "+raw) + "}}\n\n"
+	for _, tc := range []struct {
+		name                    string
+		stream, direct, started bool
+	}{
+		{name: "stream", stream: true},
+		{name: "buffered"},
+		{name: "direct", direct: true},
+		{name: "after start", stream: true, started: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := []*service.Account{poolAnthropicAccount(42201, 41011, 0), poolAnthropicAccount(42202, 41011, 1)}
+			for _, a := range accounts {
+				a.Credentials["model_mapping"] = map[string]any{"my-model": "gemini-4-neon-cc-format"}
+			}
+			h := newCompositePoolMessagesHarness(t, accounts)
+			h.gwUpstream.respond = func(compositePoolUpstreamCall, int) *http.Response {
+				status, media, data := http.StatusOK, "text/event-stream", event
+				if tc.direct {
+					status, media, data = http.StatusBadRequest, "application/json", raw
+				} else if tc.started {
+					data = `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}` + "\n\n" + event
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {media}}, Body: io.NopCloser(strings.NewReader(data))}
+			}
+			body := fmt.Sprintf(`{"model":"my-model","stream":%t,"input":"sample"}`, tc.stream)
+			c, rec := h.newRequest(t, "/v1/responses", body, service.PlatformAnthropic, service.PlatformKimi)
+			h.handler.Responses(c)
+			if tc.started {
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.failed"))
+				require.Contains(t, rec.Body.String(), "invalid_request_error")
+				require.NotContains(t, rec.Body.String(), "response.completed")
+			} else {
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+				require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.code").String())
+			}
+			require.Contains(t, rec.Body.String(), msg)
+			require.NotContains(t, rec.Body.String(), "Upstream HTTP")
+			require.Len(t, h.gwUpstream.snapshot(), 1)
+		})
+	}
 }
 
 // Responses 委派链返回 failover 错误：走既有 failover 语义换号重选，改用

@@ -148,4 +148,13 @@ func TestGatewayHandlerResponses_RoutesGeminiGroupNativelyWithPreviousResponseID
 	require.Equal(t, "Remember number 777", gjson.GetBytes(upstream.bodies[1], "contents.0.parts.0.text").String())
 	require.Equal(t, "Remembered 777.", gjson.GetBytes(upstream.bodies[1], "contents.1.parts.0.text").String())
 	require.Equal(t, "What was the number?", gjson.GetBytes(upstream.bodies[1], "contents.2.parts.0.text").String())
+
+	rec3 := postResponses(`{"model":"gemini-4-hydrogen","previous_response_id":"` + resp1ID + `","input":[
+		{"type":"function_call_output","namespace":"agent","name":"automation_run","output":` + mustJSON(t, agentHeartbeat) + `},
+		{"role":"developer","content":"heartbeat rules"}
+	]}`)
+	require.Equal(t, http.StatusOK, rec3.Code, rec3.Body.String())
+	require.Len(t, upstream.bodies, 3)
+	require.Equal(t, "user", gjson.GetBytes(upstream.bodies[2], "contents.2.role").String())
+	require.Equal(t, agentHeartbeat, gjson.GetBytes(upstream.bodies[2], "contents.2.parts.0.text").String())
 }

@@ -190,6 +190,9 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
 		// Invalid tool history is a request error, not an account outage.
+		if resp.StatusCode == http.StatusBadRequest && isGeminiModelTurnError(mappedModel, upstreamMsg) {
+			return nil, writeGeminiModelTurnError(c, originalModel, nil, nil)
+		}
 		if resp.StatusCode == http.StatusBadRequest && apicompat.IsGeminiMessagesModel(mappedModel) && isMissingThoughtSignatureError(respBody) {
 			setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
 			err := errors.New("Gemini requires the original thought_signature. Replay reasoning.encrypted_content with the tool call or start a new conversation")
@@ -726,6 +729,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	streamStatus.readErr = scanner.Err()
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
+		if isGeminiModelTurnError(mappedModel, streamStatus.upstreamErrMessage) {
+			return nil, writeGeminiModelTurnError(c, originalModel, nil, nil)
+		}
 		writeResponsesError(c, http.StatusBadGateway, "server_error", failure.message)
 		return &ForwardResult{
 			UpstreamResponseModel:         observer.Model(),
@@ -903,6 +909,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	finalizeStream := func() (*ForwardResult, error) {
 		if failure := stream.failure(); failure != nil {
+			if isGeminiModelTurnError(mappedModel, stream.upstreamErrMessage) {
+				return nil, writeGeminiModelTurnError(c, originalModel, state, clientToolRestorer)
+			}
 			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
 			})
@@ -983,6 +992,39 @@ func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
 		return json.RawMessage(fragment)
 	}
 	return json.RawMessage(string(existing) + fragment)
+}
+
+const geminiModelTurnError = "Requests ending with a model turn are not supported."
+
+// Some Messages relays wrap a Gemini HTTP 400 inside an HTTP 200 SSE error.
+// Retrying the same conversation on another account cannot fix its final role.
+func isGeminiModelTurnError(model, message string) bool {
+	if !apicompat.IsGeminiMessagesModel(model) {
+		return false
+	}
+	if raw, ok := strings.CutPrefix(message, "Upstream HTTP 400:"); ok {
+		message = gjson.Get(raw, "error.message").String()
+	}
+	return strings.TrimSpace(message) == geminiModelTurnError
+}
+
+func writeGeminiModelTurnError(c *gin.Context, model string, state *apicompat.AnthropicEventToResponsesState, restorer *apicompat.ResponsesClientToolStreamRestorer) error {
+	const code = "invalid_request_error"
+	const message = geminiModelTurnError + " End the input with a user message or a matching tool result."
+	setOpsUpstreamError(c, http.StatusBadRequest, geminiModelTurnError, "")
+	if !c.Writer.Written() {
+		c.Header("Content-Type", "application/json; charset=utf-8")
+		writeResponsesError(c, http.StatusBadRequest, code, message)
+	} else {
+		if state == nil { // A queue keepalive may have already committed the stream.
+			state = apicompat.NewAnthropicEventToResponsesState()
+			state.Model = model
+			restorer = apicompat.NewResponsesClientToolStreamRestorer(apicompat.ResponsesClientToolMapping{})
+		}
+		MarkOpsStreamError(c, code, message, http.StatusBadRequest)
+		writeAnthropicCompatResponsesStreamFailure(c, state, restorer, &anthropicCompatStreamFailure{errType: code, message: message})
+	}
+	return errors.New(message)
 }
 
 // writeResponsesError writes an error response in OpenAI Responses API format.

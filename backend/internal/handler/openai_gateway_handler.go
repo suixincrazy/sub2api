@@ -2182,10 +2182,10 @@ func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
 }
 
 func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
-	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
+	if !mayContainCodexCallOutputCandidate(body, "automation_update", "automation_run") {
 		return body, false
 	}
-	// 定时任务复用已有长对话时，会在历史调用上下文之后追加 automation_update heartbeat，
+	// 定时任务复用已有长对话时，会在历史调用上下文之后追加 heartbeat，
 	// 也可能携带 previous_response_id；它仍是客户端注入的触发消息而非历史工具调用的结果，
 	// 因此允许它与可明确配对的历史上下文共存。
 	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
@@ -2433,6 +2433,11 @@ func isCodexDelegationCandidate(item map[string]any) bool {
 }
 
 func isCodexAutomationCandidate(item map[string]any) bool {
+	// Desktop wakeups share the agent namespace with context snapshots.
+	// Only a standalone, validated heartbeat represents a new user turn.
+	if stringField(item, "name") == "automation_run" && isCodexContextCallOutput(item) {
+		return validCodexAutomationHeartbeat(stringField(item, "output"))
+	}
 	if stringField(item, "type") != "function_call_output" ||
 		stringField(item, "namespace") != "codex_app" ||
 		stringField(item, "name") != "automation_update" {
