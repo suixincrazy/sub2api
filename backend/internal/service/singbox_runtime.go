@@ -265,10 +265,11 @@ func (m *SingBoxRuntimeManager) start(ctx context.Context, proxyID int64, ownerU
 	if err != nil {
 		return nil, err
 	}
-	prefix := fmt.Sprintf("proxy-%d-%s", proxyID, hash[:12])
+	// A draining worker can still be running the same proxy after reload.
+	prefix := fmt.Sprintf("proxy-%d-%s-%d", proxyID, hash[:12], os.Getpid())
 	configPath := filepath.Join(m.workDir, prefix+".json")
 	logPath := filepath.Join(m.workDir, prefix+".log")
-	if err := os.WriteFile(configPath, rawConfig, 0o600); err != nil { //nolint:gosec // G703: 同上；文件名为 proxy-<int64>-<hash 前 12 位>，不含路径分隔符
+	if err := os.WriteFile(configPath, rawConfig, 0o600); err != nil { //nolint:gosec // G703: 同上；文件名为 proxy-<int64>-<hash 前 12 位>-<pid>，不含路径分隔符
 		return nil, err
 	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // G703: 同上

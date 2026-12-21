@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"math/rand/v2"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/google/uuid"
 )
 
 const (
@@ -17,6 +20,8 @@ const (
 	// traffic would complete. Each plan runs at most one probe at a time.
 	keepaliveRequestTimeout = 6 * time.Minute
 )
+
+const scheduledTestRunnerLeaderLockKey = "scheduled_test:runner:"
 
 type keepaliveRun struct {
 	plan   *ScheduledTestPlan
@@ -30,6 +35,10 @@ type ScheduledTestRunnerService struct {
 	scheduledSvc *ScheduledTestService
 	runTest      func(context.Context, int64, string) (*ScheduledTestResult, error)
 	rateLimitSvc *RateLimitService
+
+	lockCache  LeaderLockCache
+	db         *sql.DB
+	instanceID string
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -50,11 +59,22 @@ func NewScheduledTestRunnerService(
 ) *ScheduledTestRunnerService {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ScheduledTestRunnerService{
-		planRepo: planRepo, scheduledSvc: scheduledSvc,
+		instanceID: uuid.NewString(),
+		planRepo:   planRepo, scheduledSvc: scheduledSvc,
 		runTest:      accountTestSvc.RunKeepaliveBackground,
 		rateLimitSvc: rateLimitSvc, ctx: ctx, cancel: cancel,
 		done: make(chan struct{}), running: make(map[int64]*keepaliveRun),
 	}
+}
+
+// SetLeaderLock injects cross-instance mutual exclusion so blue/green workers
+// or multi-replica deployments never execute the same due test plan twice.
+func (s *ScheduledTestRunnerService) SetLeaderLock(lockCache LeaderLockCache, db *sql.DB) {
+	if s == nil {
+		return
+	}
+	s.lockCache = lockCache
+	s.db = db
 }
 
 func (s *ScheduledTestRunnerService) Start() {
@@ -150,6 +170,17 @@ func (s *ScheduledTestRunnerService) runScheduled() {
 }
 
 func (s *ScheduledTestRunnerService) runOnePlan(ctx context.Context, plan *ScheduledTestPlan) {
+	// Hold the lease through the async probe and schedule update, not just the
+	// scan. Independent plans can still run while a slow probe is in flight.
+	lockCtx, lockCancel := context.WithTimeout(ctx, 2*time.Second)
+	key := scheduledTestRunnerLeaderLockKey + strconv.FormatInt(plan.ID, 10)
+	release, ok := tryAcquireSingletonLeaderLock(lockCtx, s.lockCache, s.db, key, s.instanceID, keepaliveRequestTimeout+time.Minute)
+	lockCancel()
+	if !ok {
+		return
+	}
+	defer release()
+
 	// Recheck after admission: a previous request may have finished while the
 	// dispatcher was loading its snapshot, or the administrator paused the plan.
 	checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)

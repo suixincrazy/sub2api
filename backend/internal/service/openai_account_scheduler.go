@@ -2668,6 +2668,11 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			if _, exists := effectiveExcludedIDs[selection.Account.ID]; exists {
 				return nil, decision, ErrNoAvailableAccounts
 			}
+			// An incompatible transport is not a temporary account failure.
+			// Keep the HTTP binding until an eligible WS replacement actually wins.
+			if selection.stickySessionHit && !s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) {
+				ctx = markStickyBindingStale(ctx, selection.Account.ID)
+			}
 			effectiveExcludedIDs[selection.Account.ID] = struct{}{}
 		}
 	}

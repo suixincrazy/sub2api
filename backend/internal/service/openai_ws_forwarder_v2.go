@@ -669,13 +669,18 @@ readLoop:
 		}
 		imageCounter.AddSSEData(message)
 
-		if eventType == "error" || eventType == "response.failed" {
-			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+		switch eventType {
+		case "error", "response.failed":
+			if !markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage) {
+				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
+			}
 			if !wroteDownstream && openAIAccountStreamRateLimit(account, message, "") {
 				errMsg := extractOpenAISSEErrorMessage(message)
 				s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), message, "rate_limit_exceeded", "rate_limit_error", errMsg, mappedModel)
 				return nil, s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), message, errMsg)
 			}
+		case "response.incomplete":
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
 		}
 
 		if eventType == "error" {

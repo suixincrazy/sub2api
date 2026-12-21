@@ -133,6 +133,11 @@ func TestSelectAccountWithSchedulerForImages_ExplicitSizeFiltersByTier(t *testin
 			selection, err = selectOpenAIImageSizeTestAccount(t, svc, groupID, "", "4K")
 			require.NoError(t, err)
 			require.Equal(t, int64(81002), selection.Account.ID)
+
+			selection, err = selectOpenAIImageSizeTestAccount(t, svc, groupID, "", "5120x2880")
+			require.NoError(t, err)
+			require.Equal(t, int64(81002), selection.Account.ID)
+			require.Equal(t, ImageBillingSize8K, NormalizeImageBillingTierOrDefault("5120x2880"))
 		})
 	}
 }

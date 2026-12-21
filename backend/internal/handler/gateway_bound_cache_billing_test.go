@@ -43,7 +43,7 @@ func TestGatewayMessagesForceCacheBillingFollowsServingAccount(t *testing.T) {
 		{
 			name: "switched off the bound account", bound: boundID,
 			boundStatus: http.StatusInternalServerError, otherStatus: http.StatusOK,
-			wantSeen: []int64{boundID, otherID}, wantForced: true,
+			wantSeen: stickyRetryThenSwitch(boundID, otherID), wantForced: true,
 		},
 		{
 			name:        "no bound session",

@@ -132,7 +132,7 @@ func TestReadOpenAICompatBufferedTerminal_EmptyTerminalOutputGainsHostedItems(t 
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
 
-	response, _, acc, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+	response, _, acc, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
 		bufferedHostedItemsSSEResponse(bufferedHostedItemsSSE), c, account, "openai chat buffered", "req-1")
 	require.NoError(t, err)
 	require.NotNil(t, response)
@@ -160,7 +160,7 @@ func TestReadOpenAICompatBufferedTerminal_HostedItemsWithoutOutputIndexKeepArriv
 		bufferedHostedItemsCompleted,
 	)
 
-	response, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+	response, _, _, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
 		bufferedHostedItemsSSEResponse(sse), c, account, "openai chat buffered", "req-1")
 	require.NoError(t, err)
 
@@ -298,6 +298,15 @@ func TestBufferedCompat_GrokSearchCountFromRebuiltHostedItems(t *testing.T) {
 	}
 }
 
+// Each retry receives a fresh stream, just as it would over HTTP.
+func bufferedRateLimitUpstream(sse string) *httpUpstreamRecorder {
+	u := &httpUpstreamRecorder{}
+	for range upstream429MaxRetries + 1 {
+		u.responses = append(u.responses, bufferedHostedItemsSSEResponse(sse))
+	}
+	return u
+}
+
 // The output of a failed terminal only feeds the error payload, so hosted items
 // reported before the failure must not change the payload recorded for ops.
 func TestBufferedCompat_FailedTerminalKeepsErrorPayload(t *testing.T) {
@@ -316,7 +325,7 @@ func TestBufferedCompat_FailedTerminalKeepsErrorPayload(t *testing.T) {
 		cfg.Gateway.LogUpstreamErrorBody = true
 		cfg.Gateway.LogUpstreamErrorBodyMaxBytes = 4096
 		svc := &OpenAIGatewayService{
-			httpUpstream: &httpUpstreamRecorder{resp: bufferedHostedItemsSSEResponse(sse)},
+			httpUpstream: bufferedRateLimitUpstream(sse),
 			cfg:          cfg,
 		}
 		account := bufferedHostedItemsOAuthAccount()
@@ -352,7 +361,7 @@ func readBufferedOutputItems(t *testing.T, sse string) []string {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
-	response, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+	response, _, _, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
 		bufferedHostedItemsSSEResponse(sse), c, account, "openai chat buffered", "req-1")
 	require.NoError(t, err)
 	require.NotNil(t, response)

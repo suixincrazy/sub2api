@@ -90,7 +90,11 @@ func NewXrayRuntimeManager(bin, workDir string) *XrayRuntimeManager {
 	if strings.TrimSpace(workDir) == "" {
 		workDir = filepath.Join(os.TempDir(), "sub2api-xray")
 	}
-	sweepStaleXrayRuntimeFiles(workDir)
+	// During a graceful reload the draining worker still owns its files.
+	// Only a standalone process or the supervisor's first worker starts cold.
+	if generation := os.Getenv("SUB2API_WORKER_GENERATION"); generation == "" || generation == "1" {
+		sweepStaleXrayRuntimeFiles(workDir)
+	}
 	maxInstances := parseXrayMaxInstances(os.Getenv("XRAY_MAX_INSTANCES"))
 	maxInstancesPerUser := parseXrayMaxInstancesPerUser(os.Getenv("XRAY_MAX_INSTANCES_PER_USER"))
 	if maxInstancesPerUser > maxInstances {

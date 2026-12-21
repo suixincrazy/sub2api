@@ -85,6 +85,14 @@ func TestNewXrayRuntimeManagerSweepsStaleFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("SUB2API_WORKER_GENERATION", "2")
+	_ = NewXrayRuntimeManager("xray-test-helper", workDir)
+	for _, active := range []string{staleJSON, staleLog} {
+		if _, err := os.Stat(active); err != nil {
+			t.Fatalf("reload deleted the draining worker's file: %v", err)
+		}
+	}
+	t.Setenv("SUB2API_WORKER_GENERATION", "1")
 	_ = NewXrayRuntimeManager("xray-test-helper", workDir)
 	for _, removed := range []string{staleJSON, staleLog} {
 		if _, err := os.Stat(removed); !os.IsNotExist(err) {

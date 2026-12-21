@@ -72,6 +72,16 @@ func (a *Account) OpenAIImageTestSize() string {
 	return openAIImageSizeTestSizes[tiers[0]]
 }
 
+// Account configuration has three routing buckets. Keep oversized custom
+// dimensions in the highest bucket without changing their billing tier.
+func openAIImageRoutingTier(size string) (string, bool) {
+	tier, explicit := ClassifyImageBillingTier(size)
+	if tier == ImageBillingSize8K {
+		return ImageBillingSize4K, true
+	}
+	return tier, explicit
+}
+
 type openAIImageSizeRoutingCtxKey struct{}
 
 type openAIImageSizePassCtxKey struct{}
@@ -198,7 +208,7 @@ func openAIImageSizeRoutingUsesPreference(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	_, explicit := ClassifyImageBillingTier(size)
+	_, explicit := openAIImageRoutingTier(size)
 	return !explicit
 }
 
@@ -243,7 +253,7 @@ func selectOpenAIAccountByImageSizePasses(ctx context.Context, selectFn openAIAc
 	if !ok {
 		return selectFn(ctx)
 	}
-	if tier, explicit := ClassifyImageBillingTier(size); explicit {
+	if tier, explicit := openAIImageRoutingTier(size); explicit {
 		return selectFn(context.WithValue(ctx, openAIImageSizePassCtxKey{}, &openAIImageSizePass{tier: tier}))
 	}
 	start := time.Now()
@@ -298,7 +308,7 @@ func (s *OpenAIGatewayService) OpenAIImageSizeTierUnsupported(
 	requiredCapability OpenAIEndpointCapability,
 	requiredImageCapability OpenAIImagesCapability,
 ) (string, bool) {
-	tier, ok := ClassifyImageBillingTier(size)
+	tier, ok := openAIImageRoutingTier(size)
 	if !ok || s == nil || s.accountRepo == nil {
 		return "", false
 	}

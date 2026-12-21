@@ -252,11 +252,19 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	}
 
 	var messages []AnthropicMessage
+	// System/developer items after the first input or model output stay in
+	// place as user <system-reminder> messages instead of being joined into the
+	// top-level system, so system stays stable across turns and the previous
+	// turn's messages remain a prefix of the next one (prompt caching).
+	seenModelOutput := false
 
 	for _, item := range items {
+		if item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning" {
+			seenModelOutput = true
+		}
 		switch {
 		case item.Role == "system" || item.Role == "developer":
-			if len(messages) == 0 {
+			if len(messages) == 0 && !seenModelOutput {
 				text := extractTextFromContent(item.Content)
 				if text != "" {
 					systemParts = append(systemParts, text)
@@ -273,6 +281,11 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 			}
 			if anthropicContentIsEmpty(content) || anthropicContentIsOnlyBlankText(content) {
 				continue
+			}
+			// Preserve structured notices (including images) without flattening them.
+			var notice string
+			if json.Unmarshal(content, &notice) == nil {
+				content, _ = json.Marshal("<system-reminder>\n" + notice + "\n</system-reminder>")
 			}
 			messages = append(messages, AnthropicMessage{
 				Role:    "user",
