@@ -1443,6 +1443,11 @@ func normalizeModelNameForPricing(model string) string {
 	}
 
 	model = strings.TrimLeft(model, "/")
+	if strings.HasPrefix(strings.ToLower(model), "gemini-") {
+		if trimmed, ok := strings.CutSuffix(model, "-cc-format"); ok && trimmed != "" {
+			model = trimmed
+		}
+	}
 	if canonical := canonicalizeOpenAIModelAliasSpelling(model); canonical != "" {
 		if canonical == "gpt-6" {
 			return "gpt-6-astra"

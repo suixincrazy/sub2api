@@ -202,6 +202,16 @@ func RegisterGatewayRoutes(
 				})
 				return
 			}
+			if service.IsOpenAIResponsesCompactPath(c) && !isOpenAIResponsesCompatibleGatewayPlatform(c) {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+					"error": gin.H{
+						"type":    "not_found_error",
+						"message": "Responses compact is not supported for this platform",
+					},
+				})
+				return
+			}
 			next(c)
 		}
 	}

@@ -298,8 +298,8 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 		case item.Type == "function_call":
 			// function_call → assistant message with tool_use block
 			input := json.RawMessage("{}")
-			if item.Arguments != "" {
-				input = json.RawMessage(item.Arguments)
+			if trimmed := strings.TrimSpace(item.Arguments); strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+				input = json.RawMessage(trimmed)
 			}
 			block := AnthropicContentBlock{
 				Type:  "tool_use",
@@ -307,7 +307,10 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 				Name:  item.Name,
 				Input: input,
 			}
-			blockJSON, _ := json.Marshal([]AnthropicContentBlock{block})
+			blockJSON, err := json.Marshal([]AnthropicContentBlock{block})
+			if err != nil {
+				return nil, nil, fmt.Errorf("marshal tool_use block: %w", err)
+			}
 			messages = append(messages, AnthropicMessage{
 				Role:    "assistant",
 				Content: blockJSON,

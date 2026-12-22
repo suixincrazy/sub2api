@@ -522,13 +522,34 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 }
 
 // Exercise the actual bridge on the selected account. Keep the admin request
+func resolveDefaultAnthropicTestModel(account *Account) string {
+	if account != nil && account.Type == AccountTypeAPIKey && !account.IsModelSupported(claude.DefaultTestModel) {
+		mapping := account.GetModelMapping()
+		if len(mapping) > 0 {
+			keys := make([]string, 0, len(mapping))
+			for k := range mapping {
+				k = strings.TrimSpace(k)
+				if k != "" && !strings.Contains(k, "*") {
+					keys = append(keys, k)
+				}
+			}
+			slices.Sort(keys)
+			if len(keys) > 0 {
+				return keys[0]
+			}
+		}
+	}
+	return claude.DefaultTestModel
+}
+
+// testAnthropicResponses probes the Anthropic /v1/messages Responses compatibility path.
 // headers and the modal's SSE envelope separate from the inference request.
 func (s *AccountTestService) testAnthropicResponses(c *gin.Context, account *Account, model string) error {
 	if s.gatewayService == nil {
 		return s.sendErrorAndEnd(c, "Anthropic gateway is unavailable")
 	}
 	if model == "" {
-		model = claude.DefaultTestModel
+		model = resolveDefaultAnthropicTestModel(account)
 	}
 	body, err := json.Marshal(gin.H{
 		"model": model, "input": keepalivePrompt, "max_output_tokens": keepaliveMaxTokens, "stream": true,
@@ -676,7 +697,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	// Determine the model to use
 	testModelID := modelID
 	if testModelID == "" {
-		testModelID = claude.DefaultTestModel
+		testModelID = resolveDefaultAnthropicTestModel(account)
 	}
 
 	requestModel := testModelID

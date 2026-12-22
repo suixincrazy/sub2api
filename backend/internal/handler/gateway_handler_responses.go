@@ -216,12 +216,31 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		UserAgent: c.GetHeader("User-Agent"),
 		APIKeyID:  apiKey.ID,
 	}
-	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
+	var sessionHash string
+	if h.openAIGatewayService != nil {
+		sessionHash = h.openAIGatewayService.GenerateSessionHash(c, body)
+	}
+	if sessionHash == "" {
+		sessionHash = h.gatewayService.GenerateSessionHash(parsedReq)
+	}
 	groupPlatform := effectiveAPIKeyPlatform(c, apiKey)
 	selectionSessionHash := sessionHash
 	if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
 		selectionSessionHash = "gemini:" + selectionSessionHash
 	}
+	var sessionBoundAccountID int64
+	if selectionSessionHash != "" {
+		sessionBoundAccountID, _ = h.gatewayService.GetCachedSessionAccountID(requestCtx, apiKey.GroupID, selectionSessionHash)
+		if sessionBoundAccountID > 0 {
+			prefetchedGroupID := int64(0)
+			if apiKey.GroupID != nil {
+				prefetchedGroupID = *apiKey.GroupID
+			}
+			requestCtx = service.WithPrefetchedStickySession(requestCtx, sessionBoundAccountID, prefetchedGroupID, h.metadataBridgeEnabled())
+			c.Request = c.Request.WithContext(requestCtx)
+		}
+	}
+	hasBoundSession := selectionSessionHash != "" && sessionBoundAccountID > 0
 	stickyGuard := newStickySessionRollbackGuard(h.gatewayService, selectionSessionHash)
 	defer func() {
 		stickyGuard.RollbackIfUnserved(requestCtx, reqLog)
@@ -248,10 +267,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	poolDenials := newCompositePoolPlatformDenials()
 
 	// 3. Account selection + failover loop
-	fs := NewFailoverState(h.maxAccountSwitches, false)
+	fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
 	if groupPlatform == service.PlatformGemini {
-		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
+		fs = NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
 	}
+	if sessionBoundAccountID > 0 {
+		fs.SetStickyAccount(sessionBoundAccountID)
+	}
+	fs.SetBoundAccountID(sessionBoundAccountID)
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
 	var attemptedAccountIDs []int64
 	schedAPIKey := apiKey
@@ -674,7 +697,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			)
 			// The response is already committed, so the client retries; send that
 			// retry through scheduling again instead of back to this account.
-			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), apiKey.GroupID, selectionSessionHash, account.ID, err)
+			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), schedAPIKey.GroupID, selectionSessionHash, account.ID, err)
 			// 委派链流中断与 OpenAI handler 同语义：上游已计量的部分 usage 照常入账（#5148）；
 			// failover 错误恒定 result=nil，不会重复计费。
 			if delegatedResult != nil {

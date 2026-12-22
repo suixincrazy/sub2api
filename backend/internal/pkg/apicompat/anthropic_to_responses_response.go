@@ -248,6 +248,7 @@ type AnthropicEventToResponsesState struct {
 	CurrentContent             []ResponsesContentPart // message
 	CurrentAnnotations         []ResponsesAnnotation  // current open output_text part
 	textPartOpen               bool
+	funcArgsDoneSent           bool
 	CurrentArgs                string // function_call
 	CurrentSummary             string // reasoning
 	CurrentThinking            AnthropicContentBlock
@@ -515,7 +516,9 @@ func ResponsesEventToSSE(evt ResponsesStreamEvent) (string, error) {
 
 func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	if evt.Message != nil {
-		state.ResponseID = evt.Message.ID
+		if evt.Message.ID != "" {
+			state.ResponseID = evt.Message.ID
+		}
 		if state.ThinkingModel == "" {
 			state.ThinkingModel = evt.Message.Model
 		}
@@ -536,6 +539,9 @@ func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEven
 			state.ReasoningTokens = details.ThinkingTokens
 		}
 		state.mergeCacheCreationUsage(evt.Message.Usage)
+	}
+	if state.ResponseID == "" {
+		state.ResponseID = generateResponsesID()
 	}
 
 	if state.CreatedSent {
@@ -726,6 +732,7 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 				OutputIndex:  state.OutputIndex,
 				SummaryIndex: 0,
 				ItemID:       state.CurrentItemID,
+				Text:         state.CurrentSummary,
 			}),
 		}
 		events = append(events, closeCurrentResponsesItem(state)...)
@@ -762,6 +769,7 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 			Name:        state.CurrentName,
 			Arguments:   state.CurrentArgs,
 		}))
+		state.funcArgsDoneSent = true
 		events = append(events, closeCurrentResponsesItem(state)...)
 		return events
 
@@ -949,6 +957,27 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 			}),
 		)
 	}
+	if state.CurrentItemType == "function_call" && !state.funcArgsDoneSent {
+		if state.CurrentArgs == "" && state.PendingToolInput != "" {
+			state.CurrentArgs = state.PendingToolInput
+			state.currentArgsBuffer = nil
+			events = append(events, makeResponsesEvent(state, "response.function_call_arguments.delta", &ResponsesStreamEvent{
+				OutputIndex: state.OutputIndex,
+				Delta:       state.PendingToolInput,
+				ItemID:      state.CurrentItemID,
+				CallID:      state.CurrentCallID,
+				Name:        state.CurrentName,
+			}))
+		}
+		state.PendingToolInput = ""
+		events = append(events, makeResponsesEvent(state, "response.function_call_arguments.done", &ResponsesStreamEvent{
+			OutputIndex: state.OutputIndex,
+			ItemID:      state.CurrentItemID,
+			CallID:      state.CurrentCallID,
+			Name:        state.CurrentName,
+			Arguments:   state.CurrentArgs,
+		}))
+	}
 
 	// Assemble the full item: both output_item.done and response.completed must
 	// carry its content. Emitting only {type,id,status} makes SDK-side
@@ -989,6 +1018,7 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 	state.CurrentContent = nil
 	state.CurrentAnnotations = nil
 	state.textPartOpen = false
+	state.funcArgsDoneSent = false
 	state.CurrentArgs = ""
 	state.currentArgsBuffer = nil
 	state.PendingToolInput = ""

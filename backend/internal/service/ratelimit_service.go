@@ -1019,6 +1019,31 @@ func buildForbiddenErrorMessage(prefix string, upstreamMsg string, responseBody 
 	return prefix + fallback
 }
 
+// isWrappedTransientUpstream5xx403 reports whether an HTTP 403 error message
+// from an Anthropic APIKey relay explicitly wraps a transient upstream 5xx error
+// (e.g., "Upstream HTTP 500" / "Upstream HTTP 502") rather than a credential or
+// permission revocation.
+func isWrappedTransientUpstream5xx403(upstreamMsg string, responseBody []byte) bool {
+	combined := strings.ToLower(strings.TrimSpace(upstreamMsg))
+	if combined == "" && len(responseBody) > 0 {
+		combined = strings.ToLower(string(responseBody))
+	}
+	if combined == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"upstream http 500",
+		"upstream http 502",
+		"upstream http 503",
+		"upstream http 504",
+	} {
+		if strings.Contains(combined, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // handle403 处理 403 Forbidden 错误。Cloudflare 1010 是请求/边缘级拦截，
 // 不应将其视为账号级故障；其他真实 403 继续按平台策略处理。
 func (s *RateLimitService) handle403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
@@ -1048,6 +1073,18 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 	// 升级计数后被永久 SetError。
 	if isCNProviderQuotaExhausted403(account, responseBody, upstreamMsg) {
 		s.handleCNProviderQuotaExhausted403(ctx, account, upstreamMsg)
+		return true
+	}
+	// Anthropic APIKey 中转（如 anyrouter）偶发将瞬时上游 500/502/503/504 包装为 HTTP 403 返回，
+	// 这属于上游瞬时故障而非账号凭据失效，允许 failover 但不永久 SetError。
+	if account.Platform == PlatformAnthropic && account.Type == AccountTypeAPIKey &&
+		isWrappedTransientUpstream5xx403(upstreamMsg, responseBody) {
+		slog.Warn(
+			"403_wrapped_transient_upstream_5xx_skips_permanent_disable",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"upstream_message", upstreamMsg,
+		)
 		return true
 	}
 	// 国产供应商与 openai 同口径:HTML 403(CDN/代理拦截页)不构成账号失效证据,

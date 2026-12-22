@@ -69,6 +69,9 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Invalid Responses tools")
 		return nil, fmt.Errorf("adapt responses client tools: %w", err)
 	}
+	if sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesToolSchemasForPlatform(adaptedBody, account.Platform); sanitizeErr == nil && changed {
+		adaptedBody = sanitizedBody
+	}
 
 	// 2. Parse Responses request
 	var responsesReq apicompat.ResponsesRequest
@@ -176,12 +179,35 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	if resp.StatusCode == http.StatusBadRequest && account.Type == AccountTypeAPIKey && apicompat.IsGeminiMessagesModel(mappedModel) {
 		raw, readErr := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
-		if readErr == nil && isMissingThoughtSignatureError(raw) && anthropicReq.RecoverUnsignedToolHistory() {
-			recovered, marshalErr := json.Marshal(anthropicReq)
-			if marshalErr != nil {
-				return nil, fmt.Errorf("marshal recovered Messages history: %w", marshalErr)
+		var retryBody []byte
+		if readErr == nil && isTooManyFunctionDeclarationsError(raw) {
+			if pruned, truncated, changed := pruneClaudeRequestBodyTools(anthropicBody, MaxGeminiFunctionDeclarations); changed {
+				logger.L().Warn("forward_as_responses: pruned excess tool declarations on 400",
+					zap.Int64("account_id", account.ID),
+					zap.String("mapped_model", mappedModel),
+					zap.Int("truncated", truncated),
+					zap.Int("max_decls", MaxGeminiFunctionDeclarations),
+				)
+				retryBody = pruned
 			}
-			resp, forwardedBody, err = s.sendResponsesAsMessages(upstreamCtx, c, account, enforceCacheControlLimit(recovered), originalModel, mappedModel, false)
+		} else if readErr == nil && isMissingThoughtSignatureError(raw) {
+			if anthropicReq.RecoverUnsignedToolHistory() {
+				recovered, marshalErr := json.Marshal(anthropicReq)
+				if marshalErr != nil {
+					return nil, fmt.Errorf("marshal recovered Messages history: %w", marshalErr)
+				}
+				retryBody = enforceCacheControlLimit(recovered)
+			} else if repaired, count, changed := repairClaudeUnsignedToolUseThoughtSignatures(anthropicBody); changed {
+				logger.L().Warn("forward_as_responses: injected fallback thought_signature for unsigned tool_use blocks on 400",
+					zap.Int64("account_id", account.ID),
+					zap.String("mapped_model", mappedModel),
+					zap.Int("repaired_blocks", count),
+				)
+				retryBody = enforceCacheControlLimit(repaired)
+			}
+		}
+		if len(retryBody) > 0 {
+			resp, forwardedBody, err = s.sendResponsesAsMessages(upstreamCtx, c, account, retryBody, originalModel, mappedModel, false)
 			if err != nil {
 				return nil, err
 			}
@@ -307,61 +333,61 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	}
 	var result *ForwardResult
 	var handleErr error
+	writerSizeBeforeStream := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 	if clientStream {
-		writerSizeBeforeStream := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
-		var sseErr *sseStreamErrorEventError
-		switch {
-		case errors.As(handleErr, &sseErr):
-			var partialUsage *ClaudeUsage
-			if result != nil {
-				partialUsage = &result.Usage
-			} else if sseErr.ObservedUsage != nil {
-				partialUsage = sseErr.ObservedUsage
-			}
-			if MarkClaudeSafeguardError(c, claudeAccountPlatform(account), http.StatusOK, []byte(sseErr.RawData), partialUsage) {
-				msg := ""
-				if mark := GetOpsCyberPolicy(c); mark != nil {
-					msg = mark.Message
-				}
-				if msg == "" {
-					msg = "Request blocked by upstream safeguards"
-				}
-				setOpsUpstreamError(c, http.StatusBadRequest, msg, truncateString(sseErr.RawData, 2048))
-				if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
-					writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", msg)
-				}
-				return result, fmt.Errorf("claude safeguard: %s", msg)
-			}
-			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream)
-		case errors.Is(handleErr, errAnthropicNativeFirstContentTimeout):
-			if messagesBudgetExpired(c) && OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
-				return nil, messagesTimeout()
-			}
-			if s.rateLimitService != nil && ctx.Err() == nil {
-				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
-			}
-			if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
-				return nil, newAnthropicResponsesTimeoutFailoverError(
-					c, account, resp,
-					GatewayFailureReason("stream_first_content_timeout"),
-					"upstream stream timed out before first content",
-				)
-			}
-		case errors.Is(handleErr, errAnthropicNativeStreamIdle):
-			if s.rateLimitService != nil && ctx.Err() == nil {
-				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
-			}
-			if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
-				return nil, newAnthropicResponsesTimeoutFailoverError(
-					c, account, resp,
-					GatewayFailureReason("stream_data_interval_timeout"),
-					"upstream stream timed out before visible output",
-				)
-			}
-		}
 	} else {
 		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
+	}
+	var sseErr *sseStreamErrorEventError
+	switch {
+	case errors.As(handleErr, &sseErr):
+		var partialUsage *ClaudeUsage
+		if result != nil {
+			partialUsage = &result.Usage
+		} else if sseErr.ObservedUsage != nil {
+			partialUsage = sseErr.ObservedUsage
+		}
+		if MarkClaudeSafeguardError(c, claudeAccountPlatform(account), http.StatusOK, []byte(sseErr.RawData), partialUsage) {
+			msg := ""
+			if mark := GetOpsCyberPolicy(c); mark != nil {
+				msg = mark.Message
+			}
+			if msg == "" {
+				msg = "Request blocked by upstream safeguards"
+			}
+			setOpsUpstreamError(c, http.StatusBadRequest, msg, truncateString(sseErr.RawData, 2048))
+			if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
+				writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", msg)
+			}
+			return result, fmt.Errorf("claude safeguard: %s", msg)
+		}
+		return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream)
+	case errors.Is(handleErr, errAnthropicNativeFirstContentTimeout):
+		if s.rateLimitService != nil && ctx.Err() == nil {
+			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+		}
+		if messagesBudgetExpired(c) && OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
+			return nil, messagesTimeout()
+		}
+		if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
+			return nil, newAnthropicResponsesTimeoutFailoverError(
+				c, account, resp,
+				GatewayFailureReason("stream_first_content_timeout"),
+				"upstream stream timed out before first content",
+			)
+		}
+	case errors.Is(handleErr, errAnthropicNativeStreamIdle):
+		if s.rateLimitService != nil && ctx.Err() == nil {
+			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+		}
+		if OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream {
+			return nil, newAnthropicResponsesTimeoutFailoverError(
+				c, account, resp,
+				GatewayFailureReason("stream_data_interval_timeout"),
+				"upstream stream timed out before visible output",
+			)
+		}
 	}
 
 	var emptyErr *anthropicResponsesEmptyError
@@ -407,9 +433,23 @@ func (s *GatewayService) normalizeResponsesMessageBody(c *gin.Context, resp *htt
 		}{reader, resp.Body}
 		return nil
 	}
-	raw, err := ReadUpstreamResponseBody(reader, s.cfg, c, openAITooLargeError)
+	raw, err := ReadUpstreamResponseBody(reader, s.cfg, c, func(c *gin.Context) {
+		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream response body too large")
+	})
 	if err != nil {
 		return err
+	}
+	if gjson.GetBytes(raw, "type").String() == "error" {
+		var compacted bytes.Buffer
+		if json.Compact(&compacted, raw) == nil {
+			var sseBuf bytes.Buffer
+			sseBuf.WriteString("data: ")
+			sseBuf.Write(compacted.Bytes())
+			sseBuf.WriteString("\n\n")
+			_ = resp.Body.Close()
+			resp.Body = io.NopCloser(&sseBuf)
+			return nil
+		}
 	}
 	var msg apicompat.AnthropicResponse
 	if json.Unmarshal(raw, &msg) != nil || msg.Type != "message" || msg.Content == nil {
@@ -834,9 +874,6 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		}
 	}
 
-	if errors.Is(streamStatus.readErr, errAnthropicNativeFirstContentTimeout) && messagesBudgetExpired(c) {
-		return nil, messagesTimeout()
-	}
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		if !streamStatus.visibleDeadline.IsZero() && replayableResponsesInterruption(failure) {
@@ -845,19 +882,34 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if isGeminiModelTurnError(mappedModel, streamStatus.upstreamErrMessage) {
 			return nil, writeGeminiModelTurnError(c, originalModel, nil, nil)
 		}
+		var sseErr *sseStreamErrorEventError
+		if errors.As(failure.err, &sseErr) {
+			if sseErr.ObservedUsage == nil && usage.hasObservedTokens() {
+				usageCopy := usage
+				sseErr.ObservedUsage = &usageCopy
+			}
+			return nil, failure.err
+		}
+		if errors.Is(failure.err, errAnthropicNativeFirstContentTimeout) || errors.Is(failure.err, errAnthropicNativeStreamIdle) {
+			return nil, failure.err
+		}
 		statusCode, errCode := http.StatusBadGateway, "server_error"
 		if streamStatus.upstreamErrPayload != "" && MarkClaudeSafeguardError(c, "", http.StatusOK, []byte(streamStatus.upstreamErrPayload), &usage) {
 			statusCode, errCode = http.StatusBadRequest, "invalid_request_error"
 		}
 		writeResponsesError(c, statusCode, errCode, failure.message)
-		return &ForwardResult{
+		res := &ForwardResult{
 			UpstreamResponseModel:         observer.Model(),
 			UpstreamResponseModelConflict: observer.Conflict(),
 			UpstreamResponseServiceTier:   observer.ServiceTier(),
 			RequestID:                     requestID, UpstreamHeaders: resp.Header, Usage: usage,
 			Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
 			Duration: time.Since(startTime),
-		}, failure.err
+		}
+		if !res.Usage.hasObservedTokens() {
+			return nil, failure.err
+		}
+		return res, failure.err
 	}
 
 	if finalResp == nil {
@@ -1167,10 +1219,17 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			}
 			if clientOutputStarted {
 				ensureSSEHeaders()
+				errType := "server_error"
+				errMsg := anthropicResponsesEmptyMessage
+				mark := GetOpsCyberPolicy(c)
+				if state.StopReason == "refusal" || (mark != nil && mark.Code == "refusal") {
+					errType = "invalid_request_error"
+					errMsg = "Upstream declined the request (stop_reason=refusal)"
+				}
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, &anthropicCompatStreamFailure{
 					err:     emptyErr,
-					errType: "server_error",
-					message: anthropicResponsesEmptyMessage,
+					errType: errType,
+					message: errMsg,
 				})
 				res := resultWithUsage()
 				if !res.Usage.hasObservedTokens() {
@@ -1290,12 +1349,13 @@ func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
 	// Anthropic initializes tool_use.input to {} in content_block_start, then
 	// streams the actual input through input_json_delta events. Treat that empty
 	// object as a placeholder instead of prefixing it to the streamed JSON.
-	var existingObject map[string]json.RawMessage
-	isEmptyObject := json.Unmarshal(existing, &existingObject) == nil && existingObject != nil && len(existingObject) == 0
-	if len(existing) == 0 || isEmptyObject {
+	if len(existing) == 0 || bytes.Equal(bytes.TrimSpace(existing), []byte("{}")) {
 		return json.RawMessage(fragment)
 	}
-	return json.RawMessage(string(existing) + fragment)
+	out := make([]byte, len(existing)+len(fragment))
+	copy(out, existing)
+	copy(out[len(existing):], fragment)
+	return json.RawMessage(out)
 }
 
 const anthropicResponsesEmptyMessage = "Upstream completed without visible text or a tool call"
