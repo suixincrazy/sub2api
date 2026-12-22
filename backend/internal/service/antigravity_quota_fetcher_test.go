@@ -468,7 +468,8 @@ func TestFetchQuota_UsesForwardEndpointForModelsAndWindows(t *testing.T) {
 	}{
 		{name: "pro", plan: "Pro", wantDaily: true},
 		{name: "ultra", plan: "g1-ultra-tier", wantDaily: true},
-		{name: "free", plan: "Free"},
+		{name: "free", plan: "Free", wantDaily: true},
+		{name: "unknown", plan: "enterprise"},
 		{name: "explicit prod", plan: "Pro", mode: "prod"},
 		{name: "explicit daily", plan: "Free", mode: "daily", wantDaily: true},
 		{name: "model failure does not read unused prod quota", plan: "Pro", wantDaily: true, modelsStatus: http.StatusServiceUnavailable},
@@ -736,11 +737,11 @@ func TestFetchQuota_QueriesForwardEndpoint(t *testing.T) {
 			wantGroupUtil:   75,
 		},
 		{
-			name:            "free account queries prod endpoint",
+			name:            "free account queries daily endpoint",
 			planType:        "Free",
-			wantDaily:       false,
-			wantUtilization: 25,
-			wantGroupUtil:   25,
+			wantDaily:       true,
+			wantUtilization: 75,
+			wantGroupUtil:   75,
 		},
 		{
 			name:            "env override daily routes free account to daily",

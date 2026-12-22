@@ -85,7 +85,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 
 	var outputs []ResponsesOutput
 	var msgParts []ResponsesContentPart
-	preserve := IsGeminiMessagesModel(resp.Model) || claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)
+	preserve := IsGeminiMessagesModel(resp.Model) || claude.PreservesThinkingSignatures(resp.Model)
 
 	for _, block := range resp.Content {
 		switch block.Type {
@@ -522,7 +522,7 @@ func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEven
 		if IsGeminiMessagesModel(state.ThinkingModel) {
 			state.PreserveThinkingSignatures = true
 		}
-		state.PreserveThinkingSignatures = state.PreserveThinkingSignatures || claude.IsOpus55(evt.Message.Model) || claude.IsSonnet55(evt.Message.Model) || claude.IsHaiku55(evt.Message.Model) || claude.IsFable52(evt.Message.Model) || claude.IsMythos52(evt.Message.Model)
+		state.PreserveThinkingSignatures = state.PreserveThinkingSignatures || claude.PreservesThinkingSignatures(evt.Message.Model)
 		if state.Model == "" {
 			state.Model = evt.Message.Model
 		}

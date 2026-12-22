@@ -44,7 +44,7 @@ func newAccountTestQueuedAccount(id int64) *Account {
 
 func newAccountTestStreamSuccess() *http.Response {
 	resp := newJSONResponse(http.StatusOK, "")
-	resp.Body = io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))
+	resp.Body = io.NopCloser(strings.NewReader(successfulResponsesProbeSSE))
 	return resp
 }
 
