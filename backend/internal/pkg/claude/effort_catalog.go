@@ -32,6 +32,57 @@ var effortFamilies = []struct {
 	{family: "claude-haiku-5-5", levels: effortLowMediumHighXHighMax},
 }
 
+// DefaultMaxOutputTokens returns a safe default max_tokens value for a Claude
+// model when the caller omits an explicit output limit. Returns 0 for non-Claude
+// or unrecognized models so callers can apply their own fallback.
+func DefaultMaxOutputTokens(model string) int {
+	id := normalizeEffortModelID(model)
+	if !strings.HasPrefix(id, "claude-") {
+		return 0
+	}
+	if PreservesThinkingSignatures(id) {
+		return 64000
+	}
+	for _, prefix := range []string{
+		"claude-opus-5",
+		"claude-sonnet-5",
+		"claude-haiku-5",
+		"claude-fable-5",
+		"claude-mythos-5",
+		"claude-mythos-preview",
+		"claude-opus-4-8",
+		"claude-opus-4-7",
+		"claude-opus-4-6",
+		"claude-opus-4-5",
+		"claude-sonnet-4",
+		"claude-4-sonnet",
+		"claude-haiku-4-5",
+		"claude-3-7-sonnet",
+	} {
+		if id == prefix || strings.HasPrefix(id, prefix+"-") {
+			return 64000
+		}
+	}
+	for _, prefix := range []string{
+		"claude-opus-4-1",
+		"claude-opus-4",
+		"claude-4-opus",
+	} {
+		if id == prefix || strings.HasPrefix(id, prefix+"-") {
+			return 32000
+		}
+	}
+	for _, prefix := range []string{
+		"claude-3-haiku",
+		"claude-3-opus",
+	} {
+		if id == prefix || strings.HasPrefix(id, prefix+"-") {
+			return 4096
+		}
+	}
+	return 8192
+}
+
 // EffortLevelsForModel returns the output_config.effort values accepted by a
 // Claude model, ordered from the lightest to the deepest reasoning level.
 func EffortLevelsForModel(model string) []string {

@@ -47,8 +47,9 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		out.MaxTokens = *req.MaxOutputTokens
 	}
 	if out.MaxTokens == 0 {
-		// Anthropic requires max_tokens; default to a sensible value.
-		out.MaxTokens = 8192
+		// Anthropic requires max_tokens; pick a model-aware default so
+		// thinking + visible output do not prematurely hit max_output_tokens.
+		out.MaxTokens = defaultAnthropicMaxTokens(req.Model)
 	}
 
 	// Convert tools
@@ -178,6 +179,38 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	ensureMaxTokensAboveThinkingBudget(out)
 
 	return out, nil
+}
+
+// defaultAnthropicMaxTokens picks a safe default max_tokens when a Responses
+// request omits max_output_tokens (e.g., Codex CLI). Uses 64000 for modern
+// Gemini 2.5/3/4 and Claude 3.7/4.5+/5.x models (strictly within Anthropic
+// 64k/128k, Gemini 65535/65536, and Antigravity 64k/65k ceilings), 32000 for
+// Claude Opus 4/4.1, 32768 for Gemini image models, 4096 for Claude 3 Haiku/Opus,
+// and 8192 as a conservative fallback for legacy/unknown models.
+func defaultAnthropicMaxTokens(model string) int {
+	if limit := claude.DefaultMaxOutputTokens(model); limit > 0 {
+		return limit
+	}
+	if gm := strings.TrimSuffix(geminiMessagesModel(model), "-cc-format"); gm != "" {
+		switch {
+		case strings.Contains(gm, "image"):
+			return 32768
+		case strings.Contains(gm, "native-audio"),
+			strings.Contains(gm, "embedding"),
+			strings.Contains(gm, "flash-experimental"),
+			strings.HasPrefix(gm, "gemini-2.0-"),
+			strings.HasPrefix(gm, "gemini-1."):
+			return 8192
+		case strings.HasPrefix(gm, "gemini-2.5-"),
+			strings.HasPrefix(gm, "gemini-3"),
+			strings.HasPrefix(gm, "gemini-4-"),
+			strings.HasPrefix(gm, "gemini-flash-latest"),
+			strings.HasPrefix(gm, "gemini-flash-lite-latest"),
+			strings.HasPrefix(gm, "gemini-exp-"):
+			return 64000
+		}
+	}
+	return 8192
 }
 
 // thinkingBudgetMaxTokensPadding is the room left above budget_tokens when
