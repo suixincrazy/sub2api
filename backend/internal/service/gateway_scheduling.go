@@ -108,6 +108,12 @@ func (s *GatewayService) selectAccountForModelWithExclusionsOnce(ctx context.Con
 	// 注意：强制平台模式不走混合调度
 	if (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform {
 		account, err := s.selectAccountWithMixedScheduling(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
+		if isNoAvailableAccountsErr(err) && !gatewayProxyTransportQuarantineBypassed(ctx) {
+			if blocked := s.activeProxyTransportQuarantineCount(); blocked > 0 {
+				s.logProxyTransportQuarantineFailOpen(requestedModel, blocked)
+				account, err = s.selectAccountWithMixedScheduling(withGatewayProxyTransportQuarantineBypass(ctx), groupID, sessionHash, requestedModel, excludedIDs, platform)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -117,6 +123,12 @@ func (s *GatewayService) selectAccountForModelWithExclusionsOnce(ctx context.Con
 	// antigravity 分组、强制平台模式或无分组使用单平台选择
 	// 注意：强制平台模式也必须遵守分组限制，不再回退到全平台查询
 	account, err := s.selectAccountForModelWithPlatform(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
+	if isNoAvailableAccountsErr(err) && !gatewayProxyTransportQuarantineBypassed(ctx) {
+		if blocked := s.activeProxyTransportQuarantineCount(); blocked > 0 {
+			s.logProxyTransportQuarantineFailOpen(requestedModel, blocked)
+			account, err = s.selectAccountForModelWithPlatform(withGatewayProxyTransportQuarantineBypass(ctx), groupID, sessionHash, requestedModel, excludedIDs, platform)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -131,10 +143,19 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	if !isNoAvailableAccountsErr(err) {
 		return result, err
 	}
-	if !s.tryTempParkReleaseValve(ctx, groupID, requestedModel, excludedIDs) {
-		return result, err
+	if s.tryTempParkReleaseValve(ctx, groupID, requestedModel, excludedIDs) {
+		result, err = s.selectAccountWithLoadAwarenessOnce(ctx, groupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
+		if !isNoAvailableAccountsErr(err) {
+			return result, err
+		}
 	}
-	return s.selectAccountWithLoadAwarenessOnce(ctx, groupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
+	if !gatewayProxyTransportQuarantineBypassed(ctx) {
+		if blocked := s.activeProxyTransportQuarantineCount(); blocked > 0 {
+			s.logProxyTransportQuarantineFailOpen(requestedModel, blocked)
+			return s.selectAccountWithLoadAwarenessOnce(withGatewayProxyTransportQuarantineBypass(ctx), groupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
+		}
+	}
+	return result, err
 }
 
 // tryTempParkReleaseValve 解析出平台后调用阀门，返回是否真的放行了一个号。
@@ -424,7 +445,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 				continue
 			}
 			account, ok := accountByID[routingAccountID]
-			if !ok || !s.isAccountSchedulableForSelection(account) {
+			if !ok || !s.isAccountSchedulableForSelection(account) || s.isProxyTransportQuarantined(ctx, account) {
 				if !ok {
 					filteredMissing++
 				} else {
@@ -513,6 +534,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 
 						gatePass := !preempted &&
 							s.isAccountSchedulableForSelection(stickyAccount) &&
+							!s.isProxyTransportQuarantined(ctx, stickyAccount) &&
 							s.isGatewayAccountProfitEligible(ctx, stickyAccount) &&
 							platformOK &&
 							modelSupported &&
@@ -729,7 +751,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 				quotaOK := s.isAccountSchedulableForQuota(account)
 				windowCostOK := s.isAccountSchedulableForWindowCost(ctx, account, true)
 				rpmOK := s.isAccountSchedulableForRPM(ctx, account, true)
-				schedulable := s.isAccountSchedulableForSelection(account)
+				schedulable := s.isAccountSchedulableForSelection(account) && !s.isProxyTransportQuarantined(ctx, account)
 
 				// 平台/模型不匹配是确定性不兼容：该账号根本不能服务本次请求，
 				// 绑定必须让位给本次选中的账号，不能被非破坏性绑定保护住。
@@ -849,7 +871,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 		// Scheduler snapshots can be temporarily stale (bucket rebuild is throttled);
 		// re-check schedulability here so recently rate-limited/overloaded accounts
 		// are not selected again before the bucket is rebuilt.
-		if !s.isAccountSchedulableForSelection(acc) {
+		if !s.isAccountSchedulableForSelection(acc) || s.isProxyTransportQuarantined(ctx, acc) {
 			continue
 		}
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {
@@ -2335,7 +2357,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			}
 			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
 			// avoid selecting accounts that were recently rate-limited/overloaded.
-			if !s.isAccountSchedulableForSelection(acc) {
+			if !s.isAccountSchedulableForSelection(acc) || s.isProxyTransportQuarantined(ctx, acc) {
 				continue
 			}
 			if !s.isGatewayAccountProfitEligible(ctx, acc) {
@@ -2599,7 +2621,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 			}
 			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
 			// avoid selecting accounts that were recently rate-limited/overloaded.
-			if !s.isAccountSchedulableForSelection(acc) {
+			if !s.isAccountSchedulableForSelection(acc) || s.isProxyTransportQuarantined(ctx, acc) {
 				continue
 			}
 			if !s.isGatewayAccountProfitEligible(ctx, acc) {

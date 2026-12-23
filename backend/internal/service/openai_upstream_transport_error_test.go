@@ -25,6 +25,7 @@ func TestClassifyUpstreamTransportError(t *testing.T) {
 		{"no route to host", errors.New(`dial tcp 1.2.3.4:443: connect: no route to host`), upstreamTransportReachability},
 		{"dns resolution failure", errors.New(`dial tcp: lookup proxy.example.com: no such host`), upstreamTransportReachability},
 		{"network unreachable", errors.New(`dial tcp 1.2.3.4:443: connect: network is unreachable`), upstreamTransportReachability},
+		{"socks5 general server failure", errors.New(`Post "https://anyrouter.top/v1/messages?beta=true": socks connect tcp 127.0.0.1:41845->anyrouter.top:443: unknown error general SOCKS server failure`), upstreamTransportReachability},
 
 		// Transient — a temporary blip. Fail over, but do NOT evict the account.
 		{"client timeout", errors.New(`Post "https://chatgpt.com/...": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`), upstreamTransportTransient},

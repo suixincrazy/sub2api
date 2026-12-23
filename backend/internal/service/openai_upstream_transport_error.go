@@ -34,6 +34,7 @@ var upstreamReachabilityErrorMarkers = []string{
 	"no route to host",
 	"network is unreachable",
 	"no such host",
+	"general socks server failure",
 }
 
 // classifyUpstreamTransportError distinguishes reachability failures that can

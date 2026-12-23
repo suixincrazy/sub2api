@@ -295,10 +295,29 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	seenModelOutput := false
 
 	for _, item := range items {
-		if item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning" {
+		if item.Type != "agent_message" && (item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning") {
 			seenModelOutput = true
 		}
 		switch {
+		case item.Type == "agent_message":
+			// Codex multi_agent_v2 delivers parent->child tasks (NEW_TASK) and
+			// inter-agent messages (MESSAGE/FINAL_ANSWER) as agent_message items
+			// whose body sits in encrypted_content parts. Preserve plaintext
+			// payloads and label opaque cross-provider ciphertext instead of
+			// dropping encrypted_content in the generic user-content whitelist.
+			text := responsesAgentMessageTextForAnthropic(item.Content)
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			content, err := json.Marshal(text)
+			if err != nil {
+				return nil, nil, fmt.Errorf("marshal agent_message content: %w", err)
+			}
+			messages = append(messages, AnthropicMessage{
+				Role:    "user",
+				Content: content,
+			})
+
 		case item.Role == "system" || item.Role == "developer":
 			if len(messages) == 0 && !seenModelOutput {
 				text := extractTextFromContent(item.Content)
@@ -665,6 +684,50 @@ func (req *AnthropicRequest) RecoverUnsignedToolHistory() bool {
 		changed = true
 	}
 	return changed
+}
+
+// responsesAgentMessageTextForAnthropic concatenates Codex multi_agent_v2
+// agent_message text and encrypted_content parts in order. Plaintext payloads
+// (produced by Anthropic/non-OpenAI parents) are preserved verbatim; opaque
+// cross-provider ciphertext (e.g. OpenAI Fernet gAAAA...) is labeled so the
+// receiving agent knows to ask the sender for plaintext.
+func responsesAgentMessageTextForAnthropic(raw json.RawMessage) string {
+	raw = bytesTrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text
+	}
+	var parts []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, part := range parts {
+		switch rawString(part["type"]) {
+		case "input_text", "text":
+			_, _ = b.WriteString(rawString(part["text"]))
+		case "encrypted_content":
+			enc := rawString(part["encrypted_content"])
+			if isOpaqueAgentEncryptedContent(enc) {
+				_, _ = b.WriteString("[Encrypted agent payload preserved as opaque text for portable history; plaintext is unavailable. Ask the sender for a plaintext resend if needed.]\n")
+			}
+			_, _ = b.WriteString(enc)
+		}
+	}
+	return b.String()
+}
+
+func isOpaqueAgentEncryptedContent(text string) bool {
+	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, "gAAAA") {
+		return true
+	}
+	return len(text) >= 64 && strings.IndexFunc(text, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-/+=.:", r))
+	}) == -1
 }
 
 // extractTextFromContent extracts text from a content field that may be a

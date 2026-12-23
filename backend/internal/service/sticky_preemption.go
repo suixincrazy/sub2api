@@ -205,7 +205,7 @@ func (s *GatewayService) gatewayStickyPreemptionCandidates(
 		if isExcluded != nil && isExcluded(acc.ID) {
 			continue
 		}
-		if !s.isAccountSchedulableForSelection(acc) {
+		if !s.isAccountSchedulableForSelection(acc) || s.isProxyTransportQuarantined(ctx, acc) {
 			continue
 		}
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {
@@ -385,7 +385,7 @@ func (s *OpenAIGatewayService) openaiStickyPreemptionCandidates(
 		if !parentHealthyForShadow(acc, parentLookup) {
 			continue
 		}
-		if s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel) || s.isOpenAIOverloadBlocked(groupID, acc, requestedModel) {
+		if s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel) || s.isOpenAIOverloadBlocked(groupID, acc, requestedModel) || s.isOpenAIProxyStreamQuarantined(ctx, acc) {
 			continue
 		}
 		if needsUpstreamCheck && groupID != nil &&

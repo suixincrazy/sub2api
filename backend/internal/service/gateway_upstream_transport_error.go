@@ -72,6 +72,7 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 
 	// Transport attempt left local validation; count Ollama Cloud activity.
 	scheduleOllamaCloudUsageActivity(s.deferredService, account)
+	s.recordProxyTransportFailure(account, err)
 
 	if classifyUpstreamTransportError(err) != upstreamTransportTransient {
 		logUpstreamTransportPersistentFault("service.gateway", "gateway.upstream_transport_error_persistent", account, safeErr)

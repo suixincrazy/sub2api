@@ -971,6 +971,10 @@ type GatewayService struct {
 	tlsFPProfileService   *TLSFingerprintProfileService
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+
+	proxyTransportCircuitOnce   sync.Once
+	proxyTransportCircuit       *gatewayProxyTransportCircuit
+	proxyTransportFailOpenLogAt atomic.Int64
 }
 
 // NewGatewayService creates a new GatewayService
