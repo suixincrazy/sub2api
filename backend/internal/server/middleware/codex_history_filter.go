@@ -23,8 +23,18 @@ func NewCodexHistoryFilter(settings *service.SettingService) *CodexHistoryFilter
 	return &CodexHistoryFilter{settings: settings}
 }
 
-// The Messages converter needs complete signed history. Composite groups
-// may only resolve to Anthropic after model admission, so check again in Apply.
+// The Messages/Gemini/Antigravity converters need complete signed history,
+// previous_response_id, store, and single-object input. Composite groups may
+// only resolve their target platform after model admission, so check again in Apply.
+func codexHistoryBypassesFilter(platform string) bool {
+	switch platform {
+	case service.PlatformAnthropic, service.PlatformGemini, service.PlatformAntigravity:
+		return true
+	default:
+		return false
+	}
+}
+
 func (f *CodexHistoryFilter) Prepare(c *gin.Context) {
 	route := c.FullPath()
 	if !strings.HasSuffix(route, "/responses") && !strings.Contains(route, "/responses/") {
@@ -38,7 +48,7 @@ func (f *CodexHistoryFilter) Prepare(c *gin.Context) {
 		c.Next()
 		return
 	}
-	if codexHistoryPlatform(c) == service.PlatformAnthropic {
+	if codexHistoryBypassesFilter(codexHistoryPlatform(c)) {
 		c.Next()
 		return
 	}
@@ -123,7 +133,7 @@ func (f *CodexHistoryFilter) recordResponse(c *gin.Context) {
 }
 
 func (f *CodexHistoryFilter) Apply(c *gin.Context) {
-	if codexHistoryPlatform(c) == service.PlatformAnthropic {
+	if codexHistoryBypassesFilter(codexHistoryPlatform(c)) {
 		c.Next()
 		return
 	}

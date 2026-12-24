@@ -3137,6 +3137,23 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 
 func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) map[string]any {
 	if lastWithParts != nil {
+		if last != nil {
+			// Preserve trailing finishReason / promptFeedback from a part-less final SSE frame.
+			if extractGeminiFinishReason(lastWithParts) == "" {
+				if trailingFR := extractGeminiFinishReason(last); trailingFR != "" {
+					if cands, ok := lastWithParts["candidates"].([]any); ok && len(cands) > 0 {
+						if cand, ok := cands[0].(map[string]any); ok {
+							cand["finishReason"] = trailingFR
+						}
+					}
+				}
+			}
+			if extractGeminiPromptBlockReason(lastWithParts) == "" {
+				if pf, ok := last["promptFeedback"]; ok && pf != nil {
+					lastWithParts["promptFeedback"] = pf
+				}
+			}
+		}
 		return lastWithParts
 	}
 	if last != nil {
@@ -4101,6 +4118,101 @@ func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
 	}
 }
 
+func isGeminiInvalidOutputFinishReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS", "MALFORMED_RESPONSE":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractGeminiPromptBlockReason(geminiResp map[string]any) string {
+	if geminiResp == nil {
+		return ""
+	}
+	pf, ok := geminiResp["promptFeedback"].(map[string]any)
+	if !ok || pf == nil {
+		return ""
+	}
+	reason, _ := pf["blockReason"].(string)
+	reason = strings.TrimSpace(reason)
+	if reason == "" || strings.EqualFold(reason, "BLOCKED_REASON_UNSPECIFIED") {
+		return ""
+	}
+	return reason
+}
+
+func resolveGeminiResponsesStopReason(finishReason, promptBlockReason string, sawToolUse bool) string {
+	if isGeminiContentFilterFinishReason(finishReason) || strings.TrimSpace(promptBlockReason) != "" {
+		return "content_filter"
+	}
+	if sawToolUse {
+		return "tool_use"
+	}
+	return mapGeminiFinishReasonToClaudeStopReason(finishReason)
+}
+
+func convertClaudeToolChoiceToGeminiToolConfig(toolChoice any, geminiTools []any) map[string]any {
+	tcMap, ok := toolChoice.(map[string]any)
+	if !ok || tcMap == nil {
+		return nil
+	}
+	declaredFuncs := make(map[string]struct{})
+	for _, entry := range geminiTools {
+		toolObj, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		decls, ok := toolObj["functionDeclarations"].([]any)
+		if !ok {
+			continue
+		}
+		for _, d := range decls {
+			declMap, ok := d.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, ok := declMap["name"].(string); ok && strings.TrimSpace(name) != "" {
+				declaredFuncs[name] = struct{}{}
+			}
+		}
+	}
+	if len(declaredFuncs) == 0 {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(asString(tcMap["type"]))) {
+	case "auto":
+		return map[string]any{
+			"functionCallingConfig": map[string]any{"mode": "AUTO"},
+		}
+	case "none":
+		return map[string]any{
+			"functionCallingConfig": map[string]any{"mode": "NONE"},
+		}
+	case "any":
+		return map[string]any{
+			"functionCallingConfig": map[string]any{"mode": "ANY"},
+		}
+	case "tool":
+		name := strings.TrimSpace(asString(tcMap["name"]))
+		if name == "" {
+			return nil
+		}
+		if _, exists := declaredFuncs[name]; !exists {
+			return nil
+		}
+		return map[string]any{
+			"functionCallingConfig": map[string]any{
+				"mode":                 "ANY",
+				"allowedFunctionNames": []string{name},
+			},
+		}
+	default:
+		return nil
+	}
+}
+
 func convertClaudeMessagesToGeminiGenerateContent(body []byte, model string) ([]byte, error) {
 	return convertClaudeMessagesToGeminiRequest(body, model, false)
 }
@@ -4146,6 +4258,9 @@ func buildGeminiGenerateContentWithStats(body []byte, model string, markedThinki
 	tools, truncated := convertClaudeToolsToGeminiToolsWithContext(req["tools"], req["messages"], req["tool_choice"])
 	if tools != nil {
 		out["tools"] = tools
+		if toolConfig := convertClaudeToolChoiceToGeminiToolConfig(req["tool_choice"], tools); toolConfig != nil {
+			out["toolConfig"] = toolConfig
+		}
 	}
 
 	generationConfig := convertClaudeGenerationConfig(req)

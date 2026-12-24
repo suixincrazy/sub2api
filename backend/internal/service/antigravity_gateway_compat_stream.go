@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 type antigravityCompatStreamAdapter interface {
@@ -71,12 +72,20 @@ func (a *antigravityChatStreamAdapter) emitResponseEvent(event *apicompat.Respon
 
 type antigravityResponsesStreamAdapter struct {
 	anthropicState *apicompat.AnthropicEventToResponsesState
+	restorer       *apicompat.ResponsesClientToolStreamRestorer
 }
 
 func newAntigravityResponsesStreamAdapter(model string) *antigravityResponsesStreamAdapter {
+	return newAntigravityResponsesStreamAdapterWithTools(model, apicompat.ResponsesClientToolMapping{})
+}
+
+func newAntigravityResponsesStreamAdapterWithTools(model string, clientToolMapping apicompat.ResponsesClientToolMapping) *antigravityResponsesStreamAdapter {
 	state := apicompat.NewAnthropicEventToResponsesState()
 	state.Model = model
-	return &antigravityResponsesStreamAdapter{anthropicState: state}
+	return &antigravityResponsesStreamAdapter{
+		anthropicState: state,
+		restorer:       apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping),
+	}
 }
 
 func (a *antigravityResponsesStreamAdapter) Emit(event *apicompat.AnthropicStreamEvent, writer *antigravityClientWriter) {
@@ -96,8 +105,23 @@ func (a *antigravityResponsesStreamAdapter) WriteError(writer *antigravityClient
 }
 
 func (a *antigravityResponsesStreamAdapter) emitResponseEvent(event apicompat.ResponsesStreamEvent, writer *antigravityClientWriter) {
-	if data, err := apicompat.ResponsesEventToSSE(event); err == nil {
-		writer.Write([]byte(data))
+	if a.restorer == nil {
+		if data, err := apicompat.ResponsesEventToSSE(event); err == nil {
+			writer.Write([]byte(data))
+		}
+		return
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	payloads, _, err := a.restorer.RestoreEvent(payload)
+	if err != nil {
+		return
+	}
+	for _, restored := range payloads {
+		eventType := gjson.GetBytes(restored, "type").String()
+		writer.Fprintf("event: %s\ndata: %s\n\n", eventType, restored)
 	}
 }
 
@@ -625,12 +649,22 @@ func (s *AntigravityGatewayService) handleResponsesStreamingFromAntigravity(
 	startTime time.Time,
 	originalModel string,
 ) (*antigravityStreamResult, error) {
+	return s.handleResponsesStreamingFromAntigravityWithTools(c, resp, startTime, originalModel, apicompat.ResponsesClientToolMapping{})
+}
+
+func (s *AntigravityGatewayService) handleResponsesStreamingFromAntigravityWithTools(
+	c *gin.Context,
+	resp *http.Response,
+	startTime time.Time,
+	originalModel string,
+	clientToolMapping apicompat.ResponsesClientToolMapping,
+) (*antigravityStreamResult, error) {
 	return s.handleAntigravityCompatStreamAfterHeaders(
 		c,
 		resp,
 		startTime,
 		originalModel,
-		newAntigravityResponsesStreamAdapter(originalModel),
+		newAntigravityResponsesStreamAdapterWithTools(originalModel, clientToolMapping),
 		"antigravity responses stream",
 	)
 }

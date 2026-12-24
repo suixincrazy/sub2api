@@ -22,6 +22,7 @@ const (
 
 type geminiOpenAIForwardOptions struct {
 	protocol           geminiOpenAIProtocol
+	mappedModel        string
 	responseFormat     json.RawMessage
 	includeUsage       bool
 	clientToolMapping  apicompat.ResponsesClientToolMapping
@@ -119,7 +120,18 @@ func geminiResponseToResponses(
 	rawData []byte,
 	usageOverride *ClaudeUsage,
 ) (*apicompat.ResponsesResponse, *ClaudeUsage, error) {
-	claudeRespMap, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, rawData, true)
+	return geminiResponseToResponsesWithOptions(geminiResp, originalModel, "", rawData, usageOverride, false)
+}
+
+func geminiResponseToResponsesWithOptions(
+	geminiResp map[string]any,
+	originalModel string,
+	mappedModel string,
+	rawData []byte,
+	usageOverride *ClaudeUsage,
+	includeThoughtSignatures bool,
+) (*apicompat.ResponsesResponse, *ClaudeUsage, error) {
+	claudeRespMap, usage := convertGeminiToClaudeMessageWithOptions(geminiResp, originalModel, rawData, true, includeThoughtSignatures)
 	if usageOverride != nil && (usageOverride.InputTokens > 0 || usageOverride.OutputTokens > 0 || usageOverride.CacheReadInputTokens > 0) {
 		usage = usageOverride
 		if usageMap, ok := claudeRespMap["usage"].(map[string]any); ok {
@@ -131,6 +143,12 @@ func geminiResponseToResponses(
 		}
 	}
 
+	finishReason := extractGeminiFinishReason(geminiResp)
+	promptBlockReason := extractGeminiPromptBlockReason(geminiResp)
+	if isGeminiContentFilterFinishReason(finishReason) || promptBlockReason != "" {
+		claudeRespMap["stop_reason"] = "content_filter"
+	}
+
 	claudeBytes, err := json.Marshal(claudeRespMap)
 	if err != nil {
 		return nil, nil, err
@@ -139,7 +157,13 @@ func geminiResponseToResponses(
 	if err := json.Unmarshal(claudeBytes, &anthropicResp); err != nil {
 		return nil, nil, err
 	}
+	if includeThoughtSignatures && apicompat.IsGeminiMessagesModel(mappedModel) {
+		anthropicResp.Model = mappedModel
+	}
 	responsesResp := apicompat.AnthropicToResponsesResponse(&anthropicResp)
+	if responsesResp != nil && originalModel != "" {
+		responsesResp.Model = originalModel
+	}
 
 	if groundingInfo := extractGeminiGroundingMetadata(geminiResp); groundingInfo != nil {
 		var fullText strings.Builder
@@ -208,14 +232,19 @@ func (s *GeminiMessagesCompatService) writeGeminiResponsesJSON(
 
 func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, errType, code, param, message string) error {
 	MarkResponseCommitted(c)
+	if code == "" && errType != "" {
+		code = errType
+	}
+	if StopOpenAICompactSSEKeepaliveCommitted(c) || gatewaySSEStarted(c) {
+		writePreOutputResponsesFailedSSE(c, status, code, message)
+		return fmt.Errorf("%s", message)
+	}
 	errBody := gin.H{
 		"type":    errType,
 		"message": message,
 	}
 	if code != "" {
 		errBody["code"] = code
-	} else if errType != "" {
-		errBody["code"] = errType
 	}
 	if param != "" {
 		errBody["param"] = param

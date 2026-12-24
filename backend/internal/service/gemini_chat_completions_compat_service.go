@@ -112,8 +112,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	}
 
 	mappedModel := req.Model
+	opts.mappedModel = mappedModel
 
-	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody, mappedModel)
+	markedThinkingSignatures := opts.protocol == geminiOpenAIProtocolResponses
+	geminiReq, err := convertClaudeMessagesToGeminiRequest(claudeBody, mappedModel, markedThinkingSignatures)
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
@@ -141,6 +143,11 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		clientStream,
 		useUpstreamStream,
 	)
+
+	if opts.protocol == geminiOpenAIProtocolResponses && clientStream && s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
+		stopKeepalive := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+		defer stopKeepalive()
+	}
 
 	var resp *http.Response
 	// checkedPolicy 是循环内对当前 resp 的错误策略检查结果，未检查时为 nil。
@@ -284,9 +291,33 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	var firstTokenMs *int
 	clientDisconnect := false
 	streamFinished := false
+	includeThoughtSignatures := opts.protocol == geminiOpenAIProtocolResponses
 	if clientStream {
 		streamRes, err := s.handleOpenAIStreamingResponseFromGemini(ctx, c, resp, startTime, originalModel, account.Type == AccountTypeOAuth, opts)
 		if err != nil {
+			var emptyErr *anthropicResponsesEmptyError
+			if errors.As(err, &emptyErr) {
+				if emptyErr.clientOutputStarted {
+					if streamRes != nil && streamRes.usage != nil {
+						return &ForwardResult{
+							RequestID:        requestID,
+							UpstreamHeaders:  resp.Header,
+							Usage:            *streamRes.usage,
+							Model:            originalModel,
+							UpstreamModel:    mappedModel,
+							Stream:           true,
+							Duration:         time.Since(startTime),
+							FirstTokenMs:     streamRes.firstTokenMs,
+							ReasoningEffort:  reasoningEffort,
+							ClientDisconnect: streamRes.clientDisconnect,
+
+							UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
+						}, emptyErr
+					}
+					return nil, emptyErr
+				}
+				return nil, newAnthropicResponsesEmptyFailoverError(c, account, requestID, emptyErr.stopReason)
+			}
 			return nil, err
 		}
 		usage = streamRes.usage
@@ -299,11 +330,16 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 		}
 		collectedBytes, _ := json.Marshal(collected)
-		responsesResp, usageObj2, err := geminiResponseToResponses(collected, originalModel, collectedBytes, usageObj)
+		responsesResp, usageObj2, err := geminiResponseToResponsesWithOptions(collected, originalModel, mappedModel, collectedBytes, usageObj, includeThoughtSignatures)
 		if err != nil {
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 		}
 		if opts.protocol == geminiOpenAIProtocolResponses {
+			fr := extractGeminiFinishReason(collected)
+			if isAnthropicResponsesEmptyCompletion(responsesResp) ||
+				(isGeminiInvalidOutputFinishReason(fr) && !apicompat.ResponsesOutputsHaveVisibleProduct(responsesResp.Output)) {
+				return nil, newAnthropicResponsesEmptyFailoverError(c, account, requestID, fr)
+			}
 			if err := s.writeGeminiResponsesJSON(ctx, c, responsesResp, opts); err != nil {
 				return nil, err
 			}
@@ -312,7 +348,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		}
 		usage = usageObj2
 	} else {
-		usageResp, err := s.handleOpenAINonStreamingResponseFromGemini(ctx, c, resp, originalModel, account.Type == AccountTypeOAuth, opts)
+		usageResp, err := s.handleOpenAINonStreamingResponseFromGemini(ctx, c, account, requestID, resp, originalModel, account.Type == AccountTypeOAuth, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -501,6 +537,8 @@ func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestF
 func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini(
 	ctx context.Context,
 	c *gin.Context,
+	account *Account,
+	requestID string,
 	resp *http.Response,
 	originalModel string,
 	isOAuth bool,
@@ -521,19 +559,26 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 
-	responsesResp, usage, err := geminiResponseToResponses(geminiResp, originalModel, respBody, nil)
+	includeThoughtSignatures := opts.protocol == geminiOpenAIProtocolResponses
+	responsesResp, usage, err := geminiResponseToResponsesWithOptions(geminiResp, originalModel, opts.mappedModel, respBody, nil, includeThoughtSignatures)
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 
-	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	if opts.protocol == geminiOpenAIProtocolResponses {
+		fr := extractGeminiFinishReason(geminiResp)
+		if isAnthropicResponsesEmptyCompletion(responsesResp) ||
+			(isGeminiInvalidOutputFinishReason(fr) && !apicompat.ResponsesOutputsHaveVisibleProduct(responsesResp.Output)) {
+			return nil, newAnthropicResponsesEmptyFailoverError(c, account, requestID, fr)
+		}
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		if err := s.writeGeminiResponsesJSON(ctx, c, responsesResp, opts); err != nil {
 			return nil, err
 		}
 		return usage, nil
 	}
 
+	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	chatResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
 	c.JSON(http.StatusOK, chatResp)
 	return usage, nil
@@ -579,25 +624,48 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	isOAuth bool,
 	opts geminiOpenAIForwardOptions,
 ) (*geminiStreamResult, error) {
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.WriteHeader(http.StatusOK)
-
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
 
+	isResponses := opts.protocol == geminiOpenAIProtocolResponses
+	writerSizeBeforeStream := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+	sseHeadersWritten := false
+	ensureSSEHeaders := func() {
+		if sseHeadersWritten {
+			return
+		}
+		sseHeadersWritten = true
+		if isResponses {
+			StopOpenAICompactSSEKeepaliveCommitted(c)
+			if c.Writer.Written() {
+				return
+			}
+		}
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+		c.Writer.WriteHeader(http.StatusOK)
+	}
+	if !isResponses {
+		ensureSSEHeaders()
+	}
+
 	anthState := apicompat.NewAnthropicEventToResponsesState()
 	anthState.Model = originalModel
+	preserveThinkingSignatures := isResponses && apicompat.IsGeminiMessagesModel(opts.mappedModel)
+	if preserveThinkingSignatures {
+		anthState.ThinkingModel = opts.mappedModel
+		anthState.PreserveThinkingSignatures = true
+	}
 	var ccState *apicompat.ResponsesEventToChatState
 	var clientToolRestorer *apicompat.ResponsesClientToolStreamRestorer
-	if opts.protocol == geminiOpenAIProtocolChatCompletions {
+	if !isResponses {
 		ccState = apicompat.NewResponsesEventToChatState()
 		ccState.Model = originalModel
 		ccState.IncludeUsage = opts.includeUsage
@@ -610,9 +678,14 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	var firstTokenMs *int
 	firstChunk := true
 	finishReason := ""
+	promptBlockReason := ""
 	clientDisconnect := false
 	var finalResponse *apicompat.ResponsesResponse
 	stateSaved := false
+	var bufferedPreVisible []apicompat.ResponsesStreamEvent
+	bufferedPreVisibleBytes := 0
+	preVisibleFlushed := !isResponses
+	emptyCompletion := false
 	streamResult := func() *geminiStreamResult {
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnect, finished: finishReason != ""}
 	}
@@ -629,38 +702,96 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		return false
 	}
 
+	writeRestoredResponsesEvent := func(resEvt apicompat.ResponsesStreamEvent) bool {
+		payload, err := json.Marshal(resEvt)
+		if err != nil {
+			return false
+		}
+		payloads, _, err := clientToolRestorer.RestoreEvent(payload)
+		if err != nil {
+			return false
+		}
+		ensureSSEHeaders()
+		for _, restored := range payloads {
+			eventType := gjson.GetBytes(restored, "type").String()
+			if eventType == "response.completed" || eventType == "response.incomplete" {
+				if respRaw := gjson.GetBytes(restored, "response"); respRaw.Exists() {
+					var parsed apicompat.ResponsesResponse
+					if json.Unmarshal([]byte(respRaw.Raw), &parsed) == nil {
+						finalResponse = &parsed
+					}
+				}
+				// Persist previous_response_id state before flushing the terminal event
+				// so immediate follow-up turns never race ahead of the cache write.
+				if opts.storeResponseState && !stateSaved && finalResponse != nil {
+					s.saveGeminiResponsesState(ctx, c, finalResponse.ID, opts.resolvedInputItems, finalResponse.Output)
+					stateSaved = true
+				}
+			}
+			if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
+				clientDisconnect = true
+				return true
+			}
+		}
+		return false
+	}
+
+	flushBufferedPreVisible := func() bool {
+		if preVisibleFlushed {
+			return false
+		}
+		preVisibleFlushed = true
+		buffered := bufferedPreVisible
+		bufferedPreVisible = nil
+		bufferedPreVisibleBytes = 0
+		for _, evt := range buffered {
+			if writeRestoredResponsesEvent(evt) {
+				return true
+			}
+		}
+		return false
+	}
+
 	emitResponsesEvents := func(responsesEvents []apicompat.ResponsesStreamEvent) bool {
+		wroteAny := false
 		for _, resEvt := range responsesEvents {
-			if opts.protocol == geminiOpenAIProtocolResponses {
-				payload, err := json.Marshal(resEvt)
-				if err != nil {
+			if isResponses {
+				if resEvt.Type == "response.completed" && resEvt.Response != nil &&
+					(isAnthropicResponsesEmptyCompletion(resEvt.Response) ||
+						(isGeminiInvalidOutputFinishReason(finishReason) && !apicompat.ResponsesOutputsHaveVisibleProduct(resEvt.Response.Output))) {
+					emptyCompletion = true
 					continue
 				}
-				payloads, _, err := clientToolRestorer.RestoreEvent(payload)
-				if err != nil {
+				if !preVisibleFlushed {
+					if isVisibleOrTerminalResponsesEvent(resEvt) {
+						if flushBufferedPreVisible() {
+							return true
+						}
+						if writeRestoredResponsesEvent(resEvt) {
+							return true
+						}
+						wroteAny = true
+						continue
+					}
+					evtBytes := estimateResponsesStreamEventBytes(resEvt)
+					if len(bufferedPreVisible) >= maxResponsesPreVisibleBufferEvents || bufferedPreVisibleBytes+evtBytes > maxResponsesPreVisibleBufferBytes {
+						if flushBufferedPreVisible() {
+							return true
+						}
+						if writeRestoredResponsesEvent(resEvt) {
+							return true
+						}
+						wroteAny = true
+						continue
+					}
+					bufferedPreVisible = append(bufferedPreVisible, resEvt)
+					bufferedPreVisibleBytes += evtBytes
 					continue
 				}
-				for _, restored := range payloads {
-					eventType := gjson.GetBytes(restored, "type").String()
-					if eventType == "response.completed" || eventType == "response.incomplete" {
-						if respRaw := gjson.GetBytes(restored, "response"); respRaw.Exists() {
-							var parsed apicompat.ResponsesResponse
-							if json.Unmarshal([]byte(respRaw.Raw), &parsed) == nil {
-								finalResponse = &parsed
-							}
-						}
-						// Persist previous_response_id state before flushing the terminal event
-						// so immediate follow-up turns never race ahead of the cache write.
-						if opts.storeResponseState && !stateSaved && finalResponse != nil {
-							s.saveGeminiResponsesState(ctx, c, finalResponse.ID, opts.resolvedInputItems, finalResponse.Output)
-							stateSaved = true
-						}
-					}
-					if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
-						clientDisconnect = true
-						return true
-					}
+				if writeRestoredResponsesEvent(resEvt) {
+					return true
 				}
+				wroteAny = true
 				continue
 			}
 			chunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
@@ -668,9 +799,12 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 				if disconnected := writeChatChunk(chunk); disconnected {
 					return true
 				}
+				wroteAny = true
 			}
 		}
-		flusher.Flush()
+		if wroteAny {
+			flusher.Flush()
+		}
 		return false
 	}
 
@@ -698,6 +832,8 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	nextBlockIndex := 0
 	openBlockIndex := -1
 	openBlockType := ""
+	pendingThinkingSig := ""
+	pendingTextSig := ""
 	var seenText geminiTextDelta
 	var seenThought geminiTextDelta
 	openToolIndex := -1
@@ -706,14 +842,69 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	var seenToolJSON geminiTextDelta
 	var grounding geminiGroundingAccumulator
 
+	emitEmptyThinkingSigBlock := func(sig string) bool {
+		if !preserveThinkingSignatures || sig == "" {
+			return false
+		}
+		sigBlockIndex := nextBlockIndex
+		nextBlockIndex++
+		if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+			Type:         "content_block_start",
+			Index:        &sigBlockIndex,
+			ContentBlock: &apicompat.AnthropicContentBlock{Type: "thinking"},
+		}) {
+			return true
+		}
+		if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+			Type:  "content_block_delta",
+			Index: &sigBlockIndex,
+			Delta: &apicompat.AnthropicDelta{
+				Type:      "signature_delta",
+				Signature: geminiVertexThinkingSignatureMarker + sig,
+			},
+		}) {
+			return true
+		}
+		return emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+			Type:  "content_block_stop",
+			Index: &sigBlockIndex,
+		})
+	}
+
 	closeOpenBlock := func() bool {
 		if openBlockIndex < 0 {
 			return false
 		}
+		wasText := openBlockType == "text"
+		if preserveThinkingSignatures && openBlockType == "thinking" && pendingThinkingSig != "" {
+			sig := pendingThinkingSig
+			pendingThinkingSig = ""
+			idx := openBlockIndex
+			if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+				Type:  "content_block_delta",
+				Index: &idx,
+				Delta: &apicompat.AnthropicDelta{
+					Type:      "signature_delta",
+					Signature: geminiVertexThinkingSignatureMarker + sig,
+				},
+			}) {
+				openBlockIndex = -1
+				openBlockType = ""
+				return true
+			}
+		}
 		disconnected := emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "content_block_stop"})
 		openBlockIndex = -1
 		openBlockType = ""
-		return disconnected
+		if disconnected {
+			return true
+		}
+		if wasText && preserveThinkingSignatures && pendingTextSig != "" {
+			sig := pendingTextSig
+			pendingTextSig = ""
+			return emitEmptyThinkingSigBlock(sig)
+		}
+		return false
 	}
 	closeOpenTool := func() bool {
 		if openToolIndex < 0 {
@@ -752,13 +943,22 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 							finishReason = fr
 						}
+						if pbr := extractGeminiPromptBlockReason(geminiResp); pbr != "" {
+							promptBlockReason = pbr
+						}
 						grounding.Observe(geminiResp)
 						if u := counters.observe(rawBytes); u != nil {
 							usage = *u
 						}
 
 						for _, part := range extractGeminiParts(geminiResp) {
-							if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
+							if isGeminiThoughtPart(part) {
+								if preserveThinkingSignatures {
+									if sig := extractGeminiThoughtSignature(part); sig != "" {
+										pendingThinkingSig = sig
+									}
+								}
+								text, _ := part["text"].(string)
 								delta := seenThought.next(text)
 								if delta == "" {
 									continue
@@ -793,6 +993,11 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 								continue
 							}
 							if text, ok := part["text"].(string); ok && text != "" {
+								if preserveThinkingSignatures {
+									if sig := extractGeminiThoughtSignature(part); sig != "" {
+										pendingTextSig = sig
+									}
+								}
 								if openToolIndex >= 0 {
 									if closeOpenTool() {
 										return streamResult(), nil
@@ -805,6 +1010,13 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 								if openBlockType != "text" {
 									if closeOpenBlock() {
 										return streamResult(), nil
+									}
+									if preserveThinkingSignatures && pendingThinkingSig != "" {
+										sig := pendingThinkingSig
+										pendingThinkingSig = ""
+										if emitEmptyThinkingSigBlock(sig) {
+											return streamResult(), nil
+										}
 									}
 									idx := nextBlockIndex
 									nextBlockIndex++
@@ -838,14 +1050,42 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 								if strings.TrimSpace(name) == "" {
 									name = "tool"
 								}
-								if closeOpenBlock() {
-									return streamResult(), nil
-								}
 								argsJSONText := geminiToolCallArgsJSON(fc["args"])
-								if openToolIndex >= 0 && toolBoundary.startsNewBlock(openToolName, seenToolJSON.seen.String(), argsJSONText, fc) {
-									if closeOpenTool() {
+								fcSig := ""
+								if preserveThinkingSignatures {
+									fcSig = extractGeminiThoughtSignature(part)
+								}
+								startsNewTool := openToolIndex < 0 || toolBoundary.startsNewBlock(openToolName, seenToolJSON.seen.String(), argsJSONText, fc)
+								if startsNewTool {
+									if openToolIndex >= 0 {
+										if closeOpenTool() {
+											return streamResult(), nil
+										}
+									}
+									effectiveSig := fcSig
+									if effectiveSig == "" && openBlockType != "thinking" && pendingThinkingSig != "" {
+										effectiveSig = pendingThinkingSig
+										pendingThinkingSig = ""
+									}
+									if preserveThinkingSignatures && effectiveSig != "" {
+										if openBlockType == "thinking" && openBlockIndex >= 0 {
+											pendingThinkingSig = effectiveSig
+											if closeOpenBlock() {
+												return streamResult(), nil
+											}
+										} else {
+											if closeOpenBlock() {
+												return streamResult(), nil
+											}
+											if emitEmptyThinkingSigBlock(effectiveSig) {
+												return streamResult(), nil
+											}
+										}
+									} else if closeOpenBlock() {
 										return streamResult(), nil
 									}
+								} else if closeOpenBlock() {
+									return streamResult(), nil
 								}
 								if openToolIndex < 0 {
 									idx := nextBlockIndex
@@ -880,6 +1120,17 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 										return streamResult(), nil
 									}
 								}
+								continue
+							}
+
+							if preserveThinkingSignatures {
+								if sig := extractGeminiThoughtSignature(part); sig != "" {
+									if openBlockType == "text" {
+										pendingTextSig = sig
+									} else {
+										pendingThinkingSig = sig
+									}
+								}
 							}
 						}
 					}
@@ -895,6 +1146,15 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", err)
 				clientDisconnect = true
 				return streamResult(), nil
+			}
+			if isResponses && OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeStream &&
+				!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errSSETransportLimit) {
+				return nil, &anthropicResponsesEmptyError{
+					cause:               err,
+					stopReason:          finishReason,
+					outputTokens:        usage.OutputTokens,
+					clientOutputStarted: false,
+				}
 			}
 			return nil, fmt.Errorf("stream read error: %w", err)
 		}
@@ -915,6 +1175,20 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	if closeOpenTool() {
 		return streamResult(), nil
 	}
+	if preserveThinkingSignatures && pendingTextSig != "" {
+		sig := pendingTextSig
+		pendingTextSig = ""
+		if emitEmptyThinkingSigBlock(sig) {
+			return streamResult(), nil
+		}
+	}
+	if preserveThinkingSignatures && pendingThinkingSig != "" {
+		sig := pendingThinkingSig
+		pendingThinkingSig = ""
+		if emitEmptyThinkingSigBlock(sig) {
+			return streamResult(), nil
+		}
+	}
 
 	if groundingInfo != nil {
 		for _, wsItem := range geminiGroundingToResponsesWebSearchItems(groundingInfo) {
@@ -924,10 +1198,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		}
 	}
 
-	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
-	if sawToolUse {
-		stopReason = "tool_use"
-	}
+	stopReason := resolveGeminiResponsesStopReason(finishReason, promptBlockReason, sawToolUse)
 	anthState.InputTokens = usage.InputTokens
 	anthState.CacheReadInputTokens = usage.CacheReadInputTokens
 	if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
@@ -951,7 +1222,31 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	if emitResponsesEvents(apicompat.FinalizeAnthropicResponsesStream(anthState)) {
 		return streamResult(), nil
 	}
-	if opts.protocol == geminiOpenAIProtocolChatCompletions {
+	if isResponses && !clientDisconnect && (emptyCompletion || !anthState.CompletedSent) {
+		clientOutputStarted := OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream
+		errStopReason := finishReason
+		if errStopReason == "" {
+			errStopReason = stopReason
+		}
+		emptyErr := &anthropicResponsesEmptyError{
+			stopReason:          errStopReason,
+			outputTokens:        usage.OutputTokens,
+			clientOutputStarted: clientOutputStarted,
+		}
+		if clientOutputStarted {
+			ensureSSEHeaders()
+			writeAnthropicCompatResponsesStreamFailure(c, anthState, clientToolRestorer, &anthropicCompatStreamFailure{
+				errType: "upstream_error",
+				message: anthropicResponsesEmptyMessage,
+			})
+			if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheReadInputTokens > 0 {
+				return streamResult(), emptyErr
+			}
+			return nil, emptyErr
+		}
+		return nil, emptyErr
+	}
+	if !isResponses {
 		for _, chunk := range apicompat.FinalizeResponsesChatStream(ccState) {
 			if disconnected := writeChatChunk(chunk); disconnected {
 				return streamResult(), nil

@@ -110,7 +110,7 @@ func historyFilterRouter(t *testing.T, enabled bool, handler gin.HandlerFunc) (*
 			return
 		}
 		key := allowlistAPIKey(true, "mock-model")
-		key.Group.Platform = service.PlatformGemini
+		key.Group.Platform = service.PlatformGrok
 		c.Set(string(ContextKeyAPIKey), key)
 		c.Next()
 	})
@@ -136,19 +136,30 @@ func historyFilterRequest(router *gin.Engine, method, path string, body []byte, 
 }
 
 func TestCodexHistoryFilterPreservesAnthropicResponsesHistory(t *testing.T) {
-	for _, platform := range []string{service.PlatformAnthropic, service.PlatformComposite} {
-		t.Run(platform, func(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		groupPlatform  string
+		targetPlatform string
+	}{
+		{name: "anthropic", groupPlatform: service.PlatformAnthropic},
+		{name: "composite-anthropic", groupPlatform: service.PlatformComposite, targetPlatform: service.PlatformAnthropic},
+		{name: "gemini", groupPlatform: service.PlatformGemini},
+		{name: "composite-gemini", groupPlatform: service.PlatformComposite, targetPlatform: service.PlatformGemini},
+		{name: "antigravity", groupPlatform: service.PlatformAntigravity},
+		{name: "composite-antigravity", groupPlatform: service.PlatformComposite, targetPlatform: service.PlatformAntigravity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			svc := service.NewSettingService(&panelRateLimitStubRepo{}, nil)
 			require.NoError(t, svc.SetCodexHistoryFilterEnabled(context.Background(), true))
 			filter := NewCodexHistoryFilter(svc)
 			router := gin.New()
 			router.POST("/v1/responses", func(c *gin.Context) {
 				key := allowlistAPIKey(true, "mock-model")
-				key.Group.Platform = platform
+				key.Group.Platform = tc.groupPlatform
 				c.Set(string(ContextKeyAPIKey), key)
 			}, filter.Prepare, GroupModelAllowlist(), func(c *gin.Context) {
-				if platform == service.PlatformComposite {
-					c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), service.PlatformAnthropic))
+				if tc.targetPlatform != "" {
+					c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), tc.targetPlatform))
 				}
 			}, filter.Apply, func(c *gin.Context) {
 				raw, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
