@@ -868,8 +868,6 @@ export default {
         noResponseBody: 'No response body from server'
       },
       anthropic: {
-        inboundProtocol: 'Inbound protocol',
-        inboundProtocolHint: 'This account accepts both protocols. The gateway converts Responses requests to Messages upstream. This selection only applies to the test.',
         apiKeyPassthrough: 'Auto passthrough (auth only)',
         apiKeyPassthroughDesc:
           'Only applies to Anthropic API Key accounts. When enabled, messages/count_tokens are forwarded in passthrough mode with auth replacement only, while billing/concurrency/audit and safety filtering are preserved. Disable to roll back immediately.',

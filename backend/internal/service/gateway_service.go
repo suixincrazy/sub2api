@@ -939,6 +939,7 @@ type GatewayService struct {
 	userSubRepo           UserSubscriptionRepository
 	userGroupRateRepo     UserGroupRateRepository
 	cache                 GatewayCache
+	localResponsesState   geminiResponsesLocalStateStore
 	digestStore           *DigestSessionStore
 	cfg                   *config.Config
 	schedulerSnapshot     *SchedulerSnapshotService

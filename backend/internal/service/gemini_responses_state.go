@@ -135,9 +135,11 @@ func geminiResponsesOwnerAuthorized(stored geminiResponsesStoredState, caller op
 	return true
 }
 
-func (s *GeminiMessagesCompatService) loadGeminiResponsesState(
+func loadStatelessResponsesState(
 	ctx context.Context,
 	c *gin.Context,
+	cache GatewayCache,
+	localStore *geminiResponsesLocalStateStore,
 	responseID string,
 ) (*geminiResponsesStoredState, error) {
 	responseID = strings.TrimSpace(responseID)
@@ -146,14 +148,14 @@ func (s *GeminiMessagesCompatService) loadGeminiResponsesState(
 	}
 
 	var payload []byte
-	if stateCache, ok := s.cache.(GeminiResponsesStateCache); ok && stateCache != nil {
+	if stateCache, ok := cache.(GeminiResponsesStateCache); ok && stateCache != nil {
 		var err error
 		payload, err = stateCache.GetGeminiResponsesState(ctx, responseID)
 		if err != nil {
 			if errors.Is(err, ErrGeminiResponsesStateNotFound) {
 				return nil, ErrGeminiResponsesStateNotFound
 			}
-			logger.L().Warn("gemini_responses: failed to read state cache",
+			logger.L().Warn("responses_state: failed to read state cache",
 				zap.String("response_id", responseID),
 				zap.Error(err),
 			)
@@ -161,7 +163,7 @@ func (s *GeminiMessagesCompatService) loadGeminiResponsesState(
 		}
 	} else {
 		var found bool
-		payload, found = s.localResponsesState.Get(responseID)
+		payload, found = localStore.Get(responseID)
 		if !found {
 			return nil, ErrGeminiResponsesStateNotFound
 		}
@@ -183,9 +185,11 @@ func (s *GeminiMessagesCompatService) loadGeminiResponsesState(
 	return &stored, nil
 }
 
-func (s *GeminiMessagesCompatService) saveGeminiResponsesState(
+func saveStatelessResponsesState(
 	ctx context.Context,
 	c *gin.Context,
+	cache GatewayCache,
+	localStore *geminiResponsesLocalStateStore,
 	responseID string,
 	resolvedInputItems []json.RawMessage,
 	outputs []apicompat.ResponsesOutput,
@@ -213,14 +217,14 @@ func (s *GeminiMessagesCompatService) saveGeminiResponsesState(
 		return
 	}
 	if len(payload) > geminiResponsesStateMaxPayloadBytes {
-		logger.L().Debug("gemini_responses: skipping state cache write because payload exceeds limit",
+		logger.L().Debug("responses_state: skipping state cache write because payload exceeds limit",
 			zap.String("response_id", responseID),
 			zap.Int("payload_bytes", len(payload)),
 		)
 		return
 	}
 
-	if stateCache, ok := s.cache.(GeminiResponsesStateCache); ok && stateCache != nil {
+	if stateCache, ok := cache.(GeminiResponsesStateCache); ok && stateCache != nil {
 		// Detach from request cancellation so clients closing the connection right
 		// after receiving response.completed do not abort Redis persistence.
 		writeBaseCtx := context.Background()
@@ -230,19 +234,21 @@ func (s *GeminiMessagesCompatService) saveGeminiResponsesState(
 		writeCtx, cancel := context.WithTimeout(writeBaseCtx, geminiResponsesStateWriteTimeout)
 		defer cancel()
 		if err := stateCache.SetGeminiResponsesState(writeCtx, responseID, payload, geminiResponsesStateDefaultTTL); err != nil {
-			logger.L().Warn("gemini_responses: failed to write state cache",
+			logger.L().Warn("responses_state: failed to write state cache",
 				zap.String("response_id", responseID),
 				zap.Error(err),
 			)
 		}
 		return
 	}
-	s.localResponsesState.Set(responseID, payload, geminiResponsesStateDefaultTTL)
+	localStore.Set(responseID, payload, geminiResponsesStateDefaultTTL)
 }
 
-func (s *GeminiMessagesCompatService) resolveGeminiResponsesPreviousHistory(
+func resolveStatelessResponsesPreviousHistory(
 	ctx context.Context,
 	c *gin.Context,
+	cache GatewayCache,
+	localStore *geminiResponsesLocalStateStore,
 	body []byte,
 ) (rewrittenBody []byte, resolvedInputItems []json.RawMessage, shouldStore bool, prevID string, err error) {
 	shouldStore = true
@@ -261,10 +267,23 @@ func (s *GeminiMessagesCompatService) resolveGeminiResponsesPreviousHistory(
 
 	prevID = strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
 	if prevID == "" {
+		// Normalize single-object input into a 1-element array so downstream
+		// converters expecting string or array accept it cleanly.
+		if trimmed := bytes.TrimSpace(currentInputRaw); len(trimmed) > 0 && trimmed[0] == '{' {
+			wrappedJSON, err := json.Marshal(currentItems)
+			if err != nil {
+				return nil, nil, shouldStore, "", err
+			}
+			updated, err := sjson.SetRawBytes(body, "input", wrappedJSON)
+			if err != nil {
+				return nil, nil, shouldStore, "", err
+			}
+			return updated, currentItems, shouldStore, "", nil
+		}
 		return body, currentItems, shouldStore, "", nil
 	}
 
-	stored, err := s.loadGeminiResponsesState(ctx, c, prevID)
+	stored, err := loadStatelessResponsesState(ctx, c, cache, localStore, prevID)
 	if err != nil {
 		return nil, nil, shouldStore, prevID, err
 	}
@@ -288,6 +307,32 @@ func (s *GeminiMessagesCompatService) resolveGeminiResponsesPreviousHistory(
 	}
 
 	return updated, combined, shouldStore, prevID, nil
+}
+
+func (s *GeminiMessagesCompatService) loadGeminiResponsesState(
+	ctx context.Context,
+	c *gin.Context,
+	responseID string,
+) (*geminiResponsesStoredState, error) {
+	return loadStatelessResponsesState(ctx, c, s.cache, &s.localResponsesState, responseID)
+}
+
+func (s *GeminiMessagesCompatService) saveGeminiResponsesState(
+	ctx context.Context,
+	c *gin.Context,
+	responseID string,
+	resolvedInputItems []json.RawMessage,
+	outputs []apicompat.ResponsesOutput,
+) {
+	saveStatelessResponsesState(ctx, c, s.cache, &s.localResponsesState, responseID, resolvedInputItems, outputs)
+}
+
+func (s *GeminiMessagesCompatService) resolveGeminiResponsesPreviousHistory(
+	ctx context.Context,
+	c *gin.Context,
+	body []byte,
+) (rewrittenBody []byte, resolvedInputItems []json.RawMessage, shouldStore bool, prevID string, err error) {
+	return resolveStatelessResponsesPreviousHistory(ctx, c, s.cache, &s.localResponsesState, body)
 }
 
 func normalizeResponsesInputToItems(inputRaw json.RawMessage) ([]json.RawMessage, error) {

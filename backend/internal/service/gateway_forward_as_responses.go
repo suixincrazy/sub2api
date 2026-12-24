@@ -63,6 +63,22 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		body = normalizedBody
 	}
 
+	resolvedBody, resolvedInputItems, shouldStore, prevID, err := resolveStatelessResponsesPreviousHistory(ctx, c, s.cache, &s.localResponsesState, body)
+	if err != nil {
+		if errors.Is(err, ErrGeminiResponsesStateNotFound) {
+			msg := fmt.Sprintf("Previous response with id %q not found.", prevID)
+			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", msg)
+			return nil, errors.New(msg)
+		}
+		if prevID != "" {
+			writeResponsesError(c, http.StatusServiceUnavailable, "server_error", "Failed to load previous response state")
+			return nil, err
+		}
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	body = resolvedBody
+
 	// 1. Lower Codex client-side tools to function tools understood by Anthropic.
 	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsForAnthropic(body)
 	if err != nil {
@@ -79,12 +95,7 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Invalid Responses request")
 		return nil, fmt.Errorf("parse responses request: %w", err)
 	}
-	if account.Platform == PlatformAnthropic && strings.TrimSpace(responsesReq.PreviousResponseID) != "" {
-		err := errors.New("Anthropic Messages requires the full conversation in input; previous_response_id is not supported")
-		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
-	}
-	if input := bytes.TrimSpace(responsesReq.Input); len(input) == 0 || (input[0] != '"' && input[0] != '[') {
+	if len(resolvedInputItems) == 0 {
 		err := errors.New("input must be a string or array")
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
@@ -335,9 +346,9 @@ func (s *GatewayService) forwardAsResponsesOnce(
 	var handleErr error
 	writerSizeBeforeStream := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 	if clientStream {
-		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
+		result, handleErr = s.handleResponsesStreamingResponseWithState(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, shouldStore, resolvedInputItems)
 	} else {
-		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
+		result, handleErr = s.handleResponsesBufferedStreamingResponseWithState(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, shouldStore, resolvedInputItems)
 	}
 	var sseErr *sseStreamErrorEventError
 	switch {
@@ -779,6 +790,20 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	startTime time.Time,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
 ) (*ForwardResult, error) {
+	return s.handleResponsesBufferedStreamingResponseWithState(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, false, nil)
+}
+
+func (s *GatewayService) handleResponsesBufferedStreamingResponseWithState(
+	resp *http.Response,
+	c *gin.Context,
+	originalModel string,
+	mappedModel string,
+	reasoningEffort *string,
+	startTime time.Time,
+	clientToolMapping apicompat.ResponsesClientToolMapping,
+	storeResponseState bool,
+	resolvedInputItems []json.RawMessage,
+) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
@@ -957,8 +982,17 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if err != nil {
 			return nil, fmt.Errorf("restore responses client tools: %w", err)
 		}
+		if storeResponseState {
+			var restoredResp apicompat.ResponsesResponse
+			if json.Unmarshal(respBytes, &restoredResp) == nil && restoredResp.ID != "" {
+				saveStatelessResponsesState(c.Request.Context(), c, s.cache, &s.localResponsesState, restoredResp.ID, resolvedInputItems, restoredResp.Output)
+			}
+		}
 		c.Data(http.StatusOK, "application/json; charset=utf-8", respBytes)
 	} else {
+		if storeResponseState && responsesResp.ID != "" {
+			saveStatelessResponsesState(c.Request.Context(), c, s.cache, &s.localResponsesState, responsesResp.ID, resolvedInputItems, responsesResp.Output)
+		}
 		c.JSON(http.StatusOK, responsesResp)
 	}
 
@@ -987,6 +1021,20 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	reasoningEffort *string,
 	startTime time.Time,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
+) (*ForwardResult, error) {
+	return s.handleResponsesStreamingResponseWithState(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, false, nil)
+}
+
+func (s *GatewayService) handleResponsesStreamingResponseWithState(
+	resp *http.Response,
+	c *gin.Context,
+	originalModel string,
+	mappedModel string,
+	reasoningEffort *string,
+	startTime time.Time,
+	clientToolMapping apicompat.ResponsesClientToolMapping,
+	storeResponseState bool,
+	resolvedInputItems []json.RawMessage,
 ) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
@@ -1069,6 +1117,14 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		for _, restored := range payloads {
 			ensureSSEHeaders()
 			eventType := gjson.GetBytes(restored, "type").String()
+			if storeResponseState && eventType == "response.completed" {
+				var completedEvt struct {
+					Response *apicompat.ResponsesResponse `json:"response"`
+				}
+				if json.Unmarshal(restored, &completedEvt) == nil && completedEvt.Response != nil && completedEvt.Response.ID != "" {
+					saveStatelessResponsesState(c.Request.Context(), c, s.cache, &s.localResponsesState, completedEvt.Response.ID, resolvedInputItems, completedEvt.Response.Output)
+				}
+			}
 			if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
 				stream.markClientDisconnected()
 				return wrote, false

@@ -987,8 +987,6 @@ export default {
         noResponseBody: '服务器未返回响应体'
       },
       anthropic: {
-        inboundProtocol: '入站协议',
-        inboundProtocolHint: '同一账号可接收两种协议。Responses 请求会转换为 Messages 发往上游。此选择仅用于本次测试。',
         apiKeyPassthrough: '自动透传（仅替换认证）',
         apiKeyPassthroughDesc:
           '仅对 Anthropic API Key 生效。开启后，messages/count_tokens 请求将透传上游并仅替换认证，保留计费/并发/审计及必要安全过滤；关闭即可回滚到现有兼容链路。',
