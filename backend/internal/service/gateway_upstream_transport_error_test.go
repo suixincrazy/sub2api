@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 type transportTempUnschedRepoStub struct {
@@ -137,24 +138,28 @@ func TestHandleUpstreamTransportError_AttributesEventTimeProxy(t *testing.T) {
 // 传输层故障说明的是这条出网路径坏了，不是账号本身没额度。摘账号只留给额度耗尽这类
 // 确实指向账号自身的信号，否则一次代理抖动会连带废掉一个健康账号 10 分钟。
 func TestHandleUpstreamTransportError_PersistentDoesNotEvictAccount(t *testing.T) {
-	repo := &transportTempUnschedRepoStub{}
-	s := &GatewayService{accountRepo: repo}
-	c := newTransportErrorTestGin(t)
-	account := &Account{ID: 149, Name: "acc", Platform: PlatformAnthropic}
+	for _, tc := range []struct {
+		name        string
+		accountType string
+		message     string
+	}{
+		{"anthropic_refused", AccountTypeAPIKey, "SOCKS5 connect: dial tcp proxy:1080: connect: connection refused"},
+		{"bedrock_dns", AccountTypeBedrock, "lookup proxy: no such host"},
+		{"proxy_auth", AccountTypeAPIKey, "proxy authentication required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &transportTempUnschedRepoStub{}
+			s := &GatewayService{accountRepo: repo}
+			c := newTransportErrorTestGin(t)
+			account := &Account{ID: 149, Name: "acc", Platform: PlatformAnthropic, Type: tc.accountType}
 
-	err := s.handleUpstreamTransportError(context.Background(), c, account,
-		errors.New(`dial tcp 1.2.3.4:443: connect: connection refused`), OpsUpstreamErrorEvent{},
-		testTransportFailoverSpec)
+			err := s.handleUpstreamTransportError(context.Background(), c, account, errors.New(tc.message), OpsUpstreamErrorEvent{}, testTransportFailoverSpec)
 
-	var failoverErr *UpstreamFailoverError
-	if !errors.As(err, &failoverErr) {
-		t.Fatalf("expected *UpstreamFailoverError, got %T: %v", err, err)
-	}
-	if !failoverErr.ShouldRetryNextAccount() {
-		t.Fatal("persistent transport error must still allow retrying the next account")
-	}
-	if repo.calls != 0 {
-		t.Fatalf("SetTempUnschedulable called %d times for a persistent transport error, want 0", repo.calls)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.True(t, failoverErr.ShouldRetryNextAccount())
+			require.Zero(t, repo.calls, "proxy faults must not freeze the selected account")
+		})
 	}
 }
 

@@ -339,24 +339,26 @@ type AnthropicDelta struct {
 
 // ResponsesRequest is the request body for POST /v1/responses.
 type ResponsesRequest struct {
-	PromptCacheOptions json.RawMessage     `json:"prompt_cache_options,omitempty"`
-	Model              string              `json:"model"`
-	Instructions       string              `json:"instructions,omitempty"`
-	Input              json.RawMessage     `json:"input"` // string or []ResponsesInputItem
-	MaxOutputTokens    *int                `json:"max_output_tokens,omitempty"`
-	Temperature        *float64            `json:"temperature,omitempty"`
-	TopP               *float64            `json:"top_p,omitempty"`
-	Stream             bool                `json:"stream,omitempty"`
-	Tools              []ResponsesTool     `json:"tools,omitempty"`
-	Include            []string            `json:"include,omitempty"`
-	Store              *bool               `json:"store,omitempty"`
-	ParallelToolCalls  *bool               `json:"parallel_tool_calls,omitempty"`
-	Reasoning          *ResponsesReasoning `json:"reasoning,omitempty"`
-	Text               *ResponsesText      `json:"text,omitempty"`
-	ToolChoice         json.RawMessage     `json:"tool_choice,omitempty"`
-	ServiceTier        string              `json:"service_tier,omitempty"`
-	PromptCacheKey     string              `json:"prompt_cache_key,omitempty"`
-	PreviousResponseID string              `json:"previous_response_id,omitempty"`
+	chatInputAudio              map[int]map[int]string
+	chatReplayAnthropicThinking bool
+	PromptCacheOptions          json.RawMessage     `json:"prompt_cache_options,omitempty"`
+	Model                       string              `json:"model"`
+	Instructions                string              `json:"instructions,omitempty"`
+	Input                       json.RawMessage     `json:"input"` // string or []ResponsesInputItem
+	MaxOutputTokens             *int                `json:"max_output_tokens,omitempty"`
+	Temperature                 *float64            `json:"temperature,omitempty"`
+	TopP                        *float64            `json:"top_p,omitempty"`
+	Stream                      bool                `json:"stream,omitempty"`
+	Tools                       []ResponsesTool     `json:"tools,omitempty"`
+	Include                     []string            `json:"include,omitempty"`
+	Store                       *bool               `json:"store,omitempty"`
+	ParallelToolCalls           *bool               `json:"parallel_tool_calls,omitempty"`
+	Reasoning                   *ResponsesReasoning `json:"reasoning,omitempty"`
+	Text                        *ResponsesText      `json:"text,omitempty"`
+	ToolChoice                  json.RawMessage     `json:"tool_choice,omitempty"`
+	ServiceTier                 string              `json:"service_tier,omitempty"`
+	PromptCacheKey              string              `json:"prompt_cache_key,omitempty"`
+	PreviousResponseID          string              `json:"previous_response_id,omitempty"`
 	// Stop 在 Chat Completions 里是原生字段，Responses 协议本身没有。这里保留原样
 	// （string 或 []string），仅在降级到 Chat Completions 时透传，避免客户端设的
 	// 停止序列在转换层被静默丢弃。
@@ -810,6 +812,7 @@ type ResponsesStreamEvent struct {
 
 // ChatCompletionsRequest is the request body for POST /v1/chat/completions.
 type ChatCompletionsRequest struct {
+	ambiguousInputAudio bool
 	PromptCacheOptions  json.RawMessage    `json:"prompt_cache_options,omitempty"`
 	Model               string             `json:"model"`
 	Messages            []ChatMessage      `json:"messages"`
@@ -860,6 +863,7 @@ type ChatMessage struct {
 	Refusal          string           `json:"refusal,omitempty"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
 	Reasoning        string           `json:"reasoning,omitempty"`
+	ReasoningDetails json.RawMessage  `json:"reasoning_details,omitempty"`
 	Name             string           `json:"name,omitempty"`
 	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
@@ -876,6 +880,7 @@ type ChatContentPart struct {
 	Text                  string          `json:"text,omitempty"`
 	ImageURL              *ChatImageURL   `json:"image_url,omitempty"`
 	File                  *ChatFile       `json:"file,omitempty"`
+	InputAudio            json.RawMessage `json:"input_audio,omitempty"`
 }
 
 // ChatImageURL contains the URL for an image content part.
@@ -1044,8 +1049,20 @@ type ChatDelta struct {
 	Refusal          *string          `json:"refusal,omitempty"`
 	ReasoningContent *string          `json:"reasoning_content,omitempty"`
 	Reasoning        *string          `json:"reasoning,omitempty"`
+	ReasoningDetails json.RawMessage  `json:"reasoning_details,omitempty"`
 	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
 	Annotations      []ChatAnnotation `json:"annotations,omitempty"`
+}
+
+// ChatReasoningDetail is one OpenRouter-style reasoning_details entry. Chat
+// messages and deltas keep the field as raw JSON so a malformed value from a
+// client or upstream is ignored; this type is for entries this package writes
+// and for the lenient per-entry decode on replay.
+type ChatReasoningDetail struct {
+	Type   string `json:"type"`
+	Data   string `json:"data,omitempty"`
+	Format string `json:"format,omitempty"`
+	Index  int    `json:"index"`
 }
 
 func (m ChatMessage) reasoningText() string {

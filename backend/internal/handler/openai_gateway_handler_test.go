@@ -3027,10 +3027,14 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 		t.Fatal("timed out waiting for websocket handler")
 	}
 
-	expectedFrames := len(followups) + 7
+	// Structured quota exhaustion skips same-account retries. A bare 429 handshake still retries.
+	expectedFrames := len(followups) + 1
 	if handshakeLimit {
 		expectedFrames = len(followups)
 		require.Equal(t, int32(8), firstConnections.Load(), "the same account must reject the replacement handshake")
+	}
+	if !handshakeLimit {
+		require.Equal(t, int32(1), firstConnections.Load())
 	}
 	require.Len(t, firstHitCh, expectedFrames)
 	if wantClose {

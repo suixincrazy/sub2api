@@ -1066,7 +1066,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		if eventName == "error" {
+		if eventName == "error" || (eventName == "" && strings.HasPrefix(strings.TrimSpace(dataLine), "{") && strings.EqualFold(strings.TrimSpace(gjson.Get(dataLine, "type").String()), "error")) {
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 
@@ -1461,7 +1461,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					// 首个真实内容事件到达：记录首 token 耗时、停首内容定时器，先刷暂存的 message_start 再写当前事件。
 					realContentStarted = true
 					stopFirstContentTimer()
-					if data != "" && firstTokenMs == nil && data != "[DONE]" {
+					if data != "" && firstTokenMs == nil && data != "[DONE]" && !anthropicStreamDataIsPing(data) {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}

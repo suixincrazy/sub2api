@@ -455,6 +455,15 @@ func ProvideSubscriptionExpiryService(userSubRepo UserSubscriptionRepository, se
 	return svc
 }
 
+// ProvideUsageCache shares the server timing wheel and its shutdown lifecycle.
+func ProvideUsageCache(wheel *TimingWheelService) *UsageCache {
+	cache := NewUsageCache()
+	wheel.ScheduleRecurring("usage-cache:openai-probes", time.Minute, func() {
+		cache.expireOpenAIProbes(time.Now())
+	})
+	return cache
+}
+
 // ProvideTimingWheelService creates and starts TimingWheelService
 func ProvideTimingWheelService() (*TimingWheelService, error) {
 	svc, err := NewTimingWheelService()
@@ -994,7 +1003,7 @@ var ProviderSet = wire.NewSet(
 	NewAntigravityQuotaFetcher,
 	NewGrokQuotaFetcher,
 	NewUserAttributeService,
-	NewUsageCache,
+	ProvideUsageCache,
 	NewTotpService,
 	NewErrorPassthroughService,
 	NewTLSFingerprintProfileService,

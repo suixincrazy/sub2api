@@ -197,6 +197,7 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 
 	upstream.mu.Lock()
 	defer upstream.mu.Unlock()
+	require.Len(t, upstream.bodies[9921], 3, "quota exhaustion must not replay on the original account")
 	require.Len(t, upstream.bodies[9922], 1)
 	require.False(t, gjson.GetBytes(upstream.bodies[9922][0], "previous_response_id").Exists())
 }

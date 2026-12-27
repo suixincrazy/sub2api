@@ -74,8 +74,14 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
-	responsesRequest, err := chatCompletionsToResponses(settingServiceConfig(s.settingService), &request)
+	responsesRequest, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens(
+		&request,
+		configuredMinOutputTokens(settingServiceConfig(s.settingService)),
+	)
 	if err != nil {
+		if writeChatInputAudioValidationError(c, err) {
+			return nil, err
+		}
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 	claudeRequest, err := convertAntigravityCompatResponsesToAnthropic(responsesRequest)
@@ -88,6 +94,16 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	effort := extractCCReasoningEffortFromBody(body)
+	mappedModel := s.getAntigravityCompatMappedModel(account, request.Model, claudeBody, (*antigravity.ThinkingConfig)(claudeRequest.Thinking), effort)
+	if !strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
+		if _, err := apicompat.ChatCompletionsToResponses(&request); err != nil {
+			if writeChatInputAudioValidationError(c, err) {
+				return nil, err
+			}
+			return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		}
+	}
 
 	return s.forwardAntigravityCompat(ctx, c, account, antigravityCompatRequest{
 		protocol:        antigravityCompatChatCompletions,
@@ -97,7 +113,7 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		clientStream:    request.Stream,
 		includeUsage:    request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
 		startTime:       time.Now(),
-		reasoningEffort: extractCCReasoningEffortFromBody(body),
+		reasoningEffort: effort,
 	})
 }
 
@@ -273,6 +289,21 @@ func (s *AntigravityGatewayService) forwardAntigravityCompat(
 	return s.consumeAntigravityCompatResponse(ctx, c, account, call, result.resp)
 }
 
+func (s *AntigravityGatewayService) getAntigravityCompatMappedModel(account *Account, originalModel string, claudeBody []byte, thinking *antigravity.ThinkingConfig, reasoningEffort *string) string {
+	thinkingLevel := geminiThinkingLevelFromClaudeBody(claudeBody, thinking)
+	// Responses low effort omits Claude thinking; preserve the explicit level
+	// when choosing a Gemini variant instead of falling back to high.
+	if reasoningEffort != nil {
+		switch effort := strings.ToLower(strings.TrimSpace(*reasoningEffort)); effort {
+		case "low", "medium", "high", "xhigh":
+			thinkingLevel = effort
+		}
+	}
+	mappedModel := s.getMappedModelForThinkingLevel(account, originalModel, thinkingLevel)
+	thinkingEnabled := thinking != nil && (thinking.Type == "enabled" || thinking.Type == "adaptive")
+	return applyThinkingModelSuffix(mappedModel, thinkingEnabled)
+}
+
 func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 	ctx context.Context,
 	c *gin.Context,
@@ -284,28 +315,12 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 	}
 
-	thinkingLevel := geminiThinkingLevelFromClaudeBody(request.claudeBody, claudeRequest.Thinking)
-	// Responses low effort omits Claude thinking; preserve the explicit level
-	// when choosing a Gemini variant instead of falling back to high.
-	if request.reasoningEffort != nil {
-		switch effort := strings.ToLower(strings.TrimSpace(*request.reasoningEffort)); effort {
-		case "low", "medium", "high":
-			thinkingLevel = effort
-		}
-	}
-	mappedModel := s.getMappedModelForThinkingLevel(
-		account,
-		request.originalModel,
-		thinkingLevel,
-	)
+	mappedModel := s.getAntigravityCompatMappedModel(account, request.originalModel, request.claudeBody, claudeRequest.Thinking, request.reasoningEffort)
 	if mappedModel == "" {
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		message := fmt.Sprintf("model %s not in whitelist", request.originalModel)
 		return nil, s.writeAntigravityCompatError(c, http.StatusForbidden, "permission_error", message)
 	}
-	thinkingEnabled := claudeRequest.Thinking != nil &&
-		(claudeRequest.Thinking.Type == "enabled" || claudeRequest.Thinking.Type == "adaptive")
-	mappedModel = applyThinkingModelSuffix(mappedModel, thinkingEnabled)
 	if geminiImageGenerationDenied(c, nil, request.originalModel, mappedModel) {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}
@@ -601,6 +616,11 @@ func (s *AntigravityGatewayService) writeAntigravityCompatError(
 	errType string,
 	message string,
 ) error {
+	// 组合池从 OpenAI 委派链换号而来时，心跳可能已提交 SSE 响应头。
+	if gatewaySSEStarted(c) {
+		writeGatewayCCError(c, status, errType, message)
+		return errors.New(message)
+	}
 	MarkResponseCommitted(c)
 	c.JSON(status, gin.H{
 		"error": gin.H{
@@ -635,6 +655,10 @@ func (s *AntigravityGatewayService) writeMappedAntigravityCompatError(
 		Kind:               "http_error",
 		Message:            message,
 	})
+	if gatewaySSEStarted(c) {
+		writeGatewayCCError(c, mapUpstreamStatusCode(upstreamStatus), "upstream_error", getPassthroughOrDefault(message, "Upstream request failed"))
+		return fmt.Errorf("upstream error: %d %s", upstreamStatus, message)
+	}
 	c.JSON(mapUpstreamStatusCode(upstreamStatus), gin.H{
 		"error": gin.H{
 			"message": getPassthroughOrDefault(message, "Upstream request failed"),

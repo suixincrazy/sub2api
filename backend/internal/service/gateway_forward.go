@@ -27,16 +27,16 @@ const (
 	// 指数退避：第 N 次失败后的等待 = retryBaseDelay * 2^(N-1)，并且上限为 retryMaxDelay。
 	retryBaseDelay = 300 * time.Millisecond
 	retryMaxDelay  = 3 * time.Second
-
-	// 最大重试耗时（包含请求本身耗时 + 退避等待时间）。
-	// 用于防止极端情况下 goroutine 长时间堆积导致资源耗尽。
-	maxRetryElapsed = 10 * time.Second
 )
 
 // anthropicTransportFailoverBody 是传输层失败（代理/DNS/TCP/TLS，没拿到任何 HTTP
 // 状态码）时挂在 UpstreamFailoverError 上的 Anthropic 格式错误体。内容与历史上
 // 内联写出的 502 完全一致，因此 failover 真正耗尽时客户端看到的载荷不变。
 var anthropicTransportFailoverBody = []byte(`{"type":"error","error":{"type":"upstream_error","message":"Upstream request failed"}}`)
+
+// 最大重试耗时（包含请求本身耗时 + 退避等待时间）。
+// 用于防止极端情况下 goroutine 长时间堆积导致资源耗尽。
+var maxRetryElapsed = 10 * time.Second
 
 func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode int) bool {
 	if upstream429RetryEnabled(account) && statusCode == http.StatusTooManyRequests {
@@ -78,7 +78,7 @@ func (s *GatewayService) shouldFailoverUpstreamError(statusCode int) bool {
 // cache rather than the account snapshot. Never refresh or persist credentials
 // here: an unchanged token must retain the normal 401 policy.
 func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *Account, rejectedToken string) string {
-	if account == nil || account.Platform != PlatformAnthropic || account.Type != AccountTypeOAuth ||
+	if account == nil || account.Platform != PlatformAnthropic || !account.IsOAuth() ||
 		s.accountRepo == nil || rejectedToken == "" || ctx.Err() != nil {
 		return ""
 	}
@@ -87,7 +87,7 @@ func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *
 		slog.Warn("claude_oauth_401_reload_failed", "account_id", account.ID, "error", err)
 		return ""
 	}
-	if latest == nil || latest.Platform != PlatformAnthropic || latest.Type != AccountTypeOAuth ||
+	if latest == nil || latest.Platform != PlatformAnthropic || !latest.IsOAuth() ||
 		latest.Status != StatusActive || !latest.Schedulable {
 		return ""
 	}
@@ -177,7 +177,8 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
 		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			MarkResponseCommitted(c)
+			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return nil, err
 		}
 	}
@@ -472,6 +473,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 	lastWireBody := body
 	retryStart := time.Now()
 	retriedRotatedToken := false
+	checkedRotatedToken := false
 	retriedPrunedTools := false
 	retriedThoughtSigRepair := false
 	upstreamAcceptedCalled := false
@@ -523,6 +525,7 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 
 			if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
 				attempt < maxRetryAttempts && time.Since(retryStart) < maxRetryElapsed {
+				checkedRotatedToken = true
 				if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
 					_ = resp.Body.Close()
 					token = rotatedToken
@@ -950,7 +953,15 @@ func (s *GatewayService) forwardOnce(ctx context.Context, c *gin.Context, accoun
 			logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 				account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
 
-			s.handleFailoverSideEffects(ctx, resp, account, reqModel)
+			// If the in-loop rotated-token retry was skipped (e.g. retry budget elapsed),
+			// check once before applying failover side effects so a 401 from a superseded
+			// token never disables or cools down the freshly-refreshed healthy account.
+			skipFailoverSideEffects := resp.StatusCode == http.StatusUnauthorized &&
+				!retriedRotatedToken && !checkedRotatedToken &&
+				s.rotatedClaudeAccessToken(ctx, account, token) != ""
+			if !skipFailoverSideEffects {
+				s.handleFailoverSideEffects(ctx, resp, account, reqModel)
+			}
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),

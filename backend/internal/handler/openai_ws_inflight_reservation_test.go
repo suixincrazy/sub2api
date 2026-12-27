@@ -431,7 +431,7 @@ func TestOpenAIWSInflight_FailoverRebuildsFirstTurnReservation(t *testing.T) {
 				return
 			}
 			failedRequests <- payload
-			if err := conn.Write(upstreamCtx, coderws.MessageText, []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached"}}`)); err != nil {
+			if err := conn.Write(upstreamCtx, coderws.MessageText, []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit reached"}}`)); err != nil {
 				return
 			}
 		}

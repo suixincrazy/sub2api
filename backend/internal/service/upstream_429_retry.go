@@ -147,7 +147,8 @@ func (state *upstream429RetryState) retry(ctx context.Context, c *gin.Context, a
 	retry, apply, headers := state.retries, state.apply, state.headers
 	// A relay can send a 429 long after accepting the stream. Apply its
 	// cooldown once and move on instead of replaying the same slow stream.
-	if retry == upstream429MaxRetries || failure.Reason == "stream_rate_limit" {
+	if retry == upstream429MaxRetries || failure.Reason == "stream_rate_limit" || failure.streamUsageLimitReached ||
+		(account.Platform == PlatformOpenAI && isOpenAIUsageLimitReachedError(failure.ResponseBody)) {
 		state.exhausted, state.applying = true, true
 		state.mu.Unlock()
 		if apply != nil {

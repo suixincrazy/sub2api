@@ -255,7 +255,7 @@ func TestOpenAIResponsesToolSchemaCapabilities_PlatformBoundary(t *testing.T) {
 		{PlatformDeepseek, true, false},
 		{PlatformGrok, true, false},
 		{PlatformGemini, false, false},
-		{PlatformAntigravity, false, false},
+		{PlatformAntigravity, true, false},
 		{PlatformComposite, false, false},
 		{"", false, false},
 	}

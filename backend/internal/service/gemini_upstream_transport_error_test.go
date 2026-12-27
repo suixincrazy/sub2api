@@ -77,17 +77,27 @@ func TestGeminiForwardNative_TransientTransportErrorFailsOverWithoutRetry(t *tes
 
 func TestGeminiForwardNative_PersistentTransportErrorPreservesAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	svc, httpStub, repo := newGeminiTransportErrorService(errors.New(`dial tcp 1.2.3.4:443: connect: connection refused`))
-	c, _ := newGeminiNativeTestContext(t)
-	account := geminiPoolModeAPIKeyAccount()
+	for _, tc := range []struct {
+		name    string
+		message string
+	}{
+		{"refused", "dial tcp proxy:1080: connect: connection refused"},
+		{"proxy_auth", "SOCKS5 authentication failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, httpStub, repo := newGeminiTransportErrorService(errors.New(tc.message))
+			c, _ := newGeminiNativeTestContext(t)
+			account := geminiPoolModeAPIKeyAccount()
 
-	_, err := svc.ForwardNative(context.Background(), c, account,
-		"gemini-2.5-flash", "streamGenerateContent", true, []byte(geminiTransportTestNativeBody))
+			_, err := svc.ForwardNative(context.Background(), c, account,
+				"gemini-2.5-flash", "streamGenerateContent", true, []byte(geminiTransportTestNativeBody))
 
-	requireGeminiTransportFailover(t, err)
-	require.Equal(t, 1, httpStub.calls)
-	require.Zero(t, repo.calls, "proxy faults must not freeze the selected account")
-	require.False(t, c.Writer.Written())
+			requireGeminiTransportFailover(t, err)
+			require.Equal(t, 1, httpStub.calls)
+			require.Zero(t, repo.calls, "proxy faults must not freeze the selected account")
+			require.False(t, c.Writer.Written())
+		})
+	}
 }
 
 func TestGeminiForwardNative_ClientCanceledReturnsOriginalError(t *testing.T) {

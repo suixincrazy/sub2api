@@ -243,12 +243,12 @@ func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *te
 
 	resetAt := time.Now().Add(90 * time.Minute).Unix()
 	for i := 0; i < 6; i++ {
-		upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d}}`, resetAt))
+		upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_exceeded","message":"Rate limit reached","resets_at":%d}}`, resetAt))
 		retry := requirePassthroughUpstreamWrite(t, upstream, time.Second)
 		require.Equal(t, secondRequest, retry, "only the rejected second turn may be replayed")
 		require.Empty(t, repo.rateLimitCalls, "must not freeze while retries remain")
 	}
-	upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d}}`, resetAt))
+	upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_exceeded","message":"Rate limit reached","resets_at":%d}}`, resetAt))
 	_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)
 	var websocketCloseErr coderws.CloseError
 	require.ErrorAs(t, err, &websocketCloseErr)

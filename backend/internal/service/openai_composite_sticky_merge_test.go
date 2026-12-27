@@ -315,6 +315,7 @@ func TestOpenAIStickyWeightedRebindsDeterministicModelNotSupported(t *testing.T)
 				sel.ReleaseFunc()
 			}
 			require.Equal(t, supported.ID, sel.Account.ID)
+			require.False(t, sel.PreserveStickyBinding(), "disjoint aliases must allow post-admission binding")
 			require.NoError(t, svc.BindStickySessionAfterProfitAdmission(
 				ContextWithSelectionProfitGate(ctx, sel), &groupID, sessionHash, supported.ID,
 			))

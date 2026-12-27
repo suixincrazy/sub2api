@@ -21,6 +21,30 @@ import (
 	"go.uber.org/zap"
 )
 
+// resolveAnthropicResponsesModel returns the upstream model that a Responses
+// request for requestedModel is sent to on this account.
+func resolveAnthropicResponsesModel(account *Account, requestedModel string) (string, bool) {
+	if account.IsBedrock() {
+		return ResolveBedrockModelID(account, requestedModel)
+	}
+	mappedModel := requestedModel
+	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
+		mappedModel = account.GetMappedModel(requestedModel)
+	}
+	if mappedModel == requestedModel && account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
+		normalized := normalizeVertexAnthropicModelID(claude.NormalizeModelID(requestedModel))
+		if normalized != requestedModel {
+			mappedModel = normalized
+		}
+	} else if mappedModel == requestedModel && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey {
+		normalized := claude.NormalizeModelID(requestedModel)
+		if normalized != requestedModel {
+			mappedModel = normalized
+		}
+	}
+	return mappedModel, true
+}
+
 // ForwardAsResponses accepts an OpenAI Responses API request body, converts it
 // to Anthropic Messages format, forwards to the Anthropic upstream, and converts
 // the response back to Responses format. This enables OpenAI Responses API
@@ -55,7 +79,9 @@ func (s *GatewayService) forwardAsResponsesOnce(
 		return nil, err
 	}
 
-	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
+	// Legacy messages need the final upstream model to decide which history to keep.
+	ingressModel, _ := resolveAnthropicResponsesModel(account, gjson.GetBytes(body, "model").String())
+	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressForUpstream(s.cfg, body, ingressModel)
 	if err != nil {
 		return nil, err
 	}
@@ -105,28 +131,11 @@ func (s *GatewayService) forwardAsResponsesOnce(
 
 	// 3. Convert Responses → Anthropic
 	// Resolve the final upstream model before model-specific conversion.
-	mappedModel := originalModel
-	if account.IsBedrock() {
-		var ok bool
-		mappedModel, ok = ResolveBedrockModelID(account, originalModel)
-		if !ok {
-			err := fmt.Errorf("unsupported bedrock model: %s", originalModel)
-			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return nil, err
-		}
-	} else if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
-		mappedModel = account.GetMappedModel(originalModel)
-	}
-	if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
-		normalized := normalizeVertexAnthropicModelID(claude.NormalizeModelID(originalModel))
-		if normalized != originalModel {
-			mappedModel = normalized
-		}
-	} else if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey && !account.IsBedrock() {
-		normalized := claude.NormalizeModelID(originalModel)
-		if normalized != originalModel {
-			mappedModel = normalized
-		}
+	mappedModel, ok := resolveAnthropicResponsesModel(account, originalModel)
+	if !ok {
+		err := fmt.Errorf("unsupported bedrock model: %s", originalModel)
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
 	}
 	if err := validateClaude55Request(body, mappedModel); err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -623,15 +632,29 @@ func liftResponsesAdditionalTools(requestBody map[string]any) (bool, error) {
 // ExtractResponsesReasoningEffortFromBody reads Responses API reasoning.effort
 // and normalizes it for usage logging.
 func ExtractResponsesReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	raw := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
-	if raw == "" {
-		return nil
-	}
 	model := firstNonEmpty(modelCandidates...)
 	if model == "" {
 		model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
-	normalized := normalizeOpenAIReasoningEffortForModel(raw, model)
+	if _, inputEffort := latestResponsesInputEffort(body, recognizedResponsesEffort(model)); inputEffort != "" {
+		normalized := normalizeOpenAIUsageReasoningEffort(inputEffort, model)
+		if normalized == "" {
+			return nil
+		}
+		return &normalized
+	}
+	if hasGPT63ModelCandidate(model) && hasResponsesExperimentalPersistent(body) {
+		value := ReasoningEffortPersistent
+		return &value
+	}
+	raw := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+	if raw == "" {
+		raw = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+	}
+	if raw == "" {
+		return nil
+	}
+	normalized := normalizeOpenAIUsageReasoningEffort(raw, model)
 	if normalized == "" {
 		return nil
 	}
@@ -931,7 +954,8 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponseWithState(
 			Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
 			Duration: time.Since(startTime),
 		}
-		if !res.Usage.hasObservedTokens() {
+		// A corrected cache counter may legitimately reach zero before EOF.
+		if !res.Usage.hasObservedTokens() && !usage.cacheCreationInputTokensFromDetails && !usage.cacheCreationInputTokensPresent {
 			return nil, failure.err
 		}
 		return res, failure.err
@@ -951,7 +975,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponseWithState(
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	responsesResp.Model = originalModel // Use original model name
 
-	if isAnthropicResponsesEmptyCompletion(responsesResp) {
+	if isAnthropicResponsesEmptyTerminal(responsesResp, apicompat.AnthropicStopReasonString(finalResp.StopReason)) {
 		UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
 		reasoningTokens := usage.thinkingTokens
 		if reasoningTokens == 0 && responsesResp.Usage != nil && responsesResp.Usage.OutputTokensDetails != nil {
@@ -1155,7 +1179,7 @@ func (s *GatewayService) handleResponsesStreamingResponseWithState(
 	emitResponsesEvents := func(events []apicompat.ResponsesStreamEvent) {
 		wrote := false
 		for _, evt := range events {
-			if evt.Type == "response.completed" && isAnthropicResponsesEmptyCompletion(evt.Response) {
+			if (evt.Type == "response.completed" || evt.Type == "response.incomplete") && isAnthropicResponsesEmptyTerminal(evt.Response, state.StopReason) {
 				emptyCompletion = true
 				if state.SequenceNumber > 0 {
 					state.SequenceNumber--
@@ -1382,6 +1406,9 @@ func (s *GatewayService) handleResponsesStreamingResponseWithState(
 
 	shouldFlushCarry := OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeStream || (stream.failure() == nil && state.CreatedSent)
 	flushToolNameCarry(c, shouldFlushCarry, toolNameRestorer, processEvent)
+	if stream.upstreamErrPayload != "" {
+		MarkClaudeSafeguardError(c, "", http.StatusOK, []byte(stream.upstreamErrPayload), &usage)
+	}
 	return finalizeStream()
 }
 
@@ -1405,7 +1432,10 @@ func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
 	// Anthropic initializes tool_use.input to {} in content_block_start, then
 	// streams the actual input through input_json_delta events. Treat that empty
 	// object as a placeholder instead of prefixing it to the streamed JSON.
-	if len(existing) == 0 || bytes.Equal(bytes.TrimSpace(existing), []byte("{}")) {
+	trimmed := bytes.TrimSpace(existing)
+	emptyObject := len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' &&
+		len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+	if len(existing) == 0 || emptyObject {
 		return json.RawMessage(fragment)
 	}
 	out := make([]byte, len(existing)+len(fragment))
@@ -1436,6 +1466,15 @@ func (e *anthropicResponsesEmptyError) Error() string {
 		return fmt.Sprintf("%s (stop_reason=%s)", anthropicResponsesEmptyMessage, e.stopReason)
 	}
 	return anthropicResponsesEmptyMessage
+}
+
+// A refusal without visible output must reach the request-error path even
+// though the protocol converter now marks refusals incomplete.
+func isAnthropicResponsesEmptyTerminal(resp *apicompat.ResponsesResponse, stopReason string) bool {
+	if resp != nil && strings.TrimSpace(stopReason) == "refusal" {
+		return !apicompat.ResponsesOutputsHaveVisibleProduct(resp.Output)
+	}
+	return isAnthropicResponsesEmptyCompletion(resp)
 }
 
 func isAnthropicResponsesEmptyCompletion(resp *apicompat.ResponsesResponse) bool {
