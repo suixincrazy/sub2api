@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -95,6 +96,64 @@ func TestApplyCodexOAuthTransform_PreservesMaxOutputTokensAndStripsCompactOrNull
 		require.NotContains(t, reqBody, "store")
 		require.NotContains(t, reqBody, "stream")
 	})
+}
+
+func TestForwardResponsesAPIKeyDefaultMaxOutputTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "Deepseek-V4.1-Flash-1214"
+	for _, tc := range []struct {
+		name       string
+		configured any
+		fields     string
+		want       string
+		nonCodex   bool
+		compact    bool
+		ollama     bool
+	}{
+		{name: "Codex mapped model", configured: float64(8192), want: "8192"},
+		{name: "other client", configured: json.Number("12288"), want: "12288", nonCodex: true},
+		{name: "client requests less", configured: 8192, fields: `,"max_output_tokens":32`, want: "32"},
+		{name: "client requests more", configured: 8192, fields: `,"max_output_tokens":16384`, want: "16384"},
+		{name: "null has no limit", configured: 8192, fields: `,"max_output_tokens":null`, want: "8192"},
+		{name: "legacy limit", configured: 8192, fields: `,"max_tokens":1024`, want: "1024", nonCodex: true},
+		{name: "completion limit prevents a second limit", configured: 8192, fields: `,"max_completion_tokens":1024`},
+		{name: "provider cap applies to default", configured: 8192, ollama: true, want: "4096"},
+		{name: "no default"},
+		{name: "disabled", configured: 0},
+		{name: "invalid", configured: -1},
+		{name: "compact", configured: 8192, compact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := openaiMappedDeepSeekResponsesImageAccount()
+			account.Credentials["base_url"] = "https://upstream.example"
+			account.Credentials["model_mapping"] = map[string]any{"gpt-6.2-sol": model}
+			account.Extra["openai_responses_mode"] = "force_responses"
+			if tc.ollama {
+				account.Credentials["base_url"] = "https://ollama.com"
+				account.Extra[OllamaCloudMaxTokensCapExtraKey] = 4096
+			}
+			if tc.configured != nil {
+				account.Extra["default_max_output_tokens"] = tc.configured
+			}
+			path := "/v1/responses"
+			if tc.compact {
+				path += "/compact"
+			}
+			body := []byte(`{"model":"gpt-6.2-sol","stream":true,"input":[{"role":"user","content":"hello"}]` + tc.fields + `}`)
+			c := adaptiveProtocolTestContext(path, body)
+			if !tc.nonCodex {
+				c.Request.Header.Set("User-Agent", CodexCanonicalUserAgent())
+				c.Request.Header.Set(responsesLiteHeader, "true")
+			}
+			upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
+			svc := &OpenAIGatewayService{cfg: deepSeekChatFallbackTestConfig(), httpUpstream: upstream}
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.Error(t, err)
+			require.NotEmpty(t, upstream.lastBody)
+			require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+			require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "max_output_tokens").Raw)
+		})
+	}
 }
 
 func TestOpenAIGatewayService_Forward_CodexOAuthPreservesMaxOutputTokens(t *testing.T) {

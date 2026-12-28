@@ -1662,6 +1662,23 @@ func (a *Account) IsOpenAIApiKey() bool {
 	return a.IsOpenAI() && a.Type == AccountTypeAPIKey
 }
 
+func (a *Account) defaultResponsesMaxOutputTokens() int64 {
+	if !a.IsOpenAIApiKey() {
+		return 0
+	}
+	budget := int64(parseExtraInt(a.Extra["default_max_output_tokens"]))
+	if budget <= 0 {
+		return 0
+	}
+	// The provider clamp reads the original body, before pending patches.
+	if isOllamaCloudOutboundBaseURL(ollamaCloudResponsesUpstreamBaseURL(a)) {
+		if limit := ollamaCloudMaxTokensCap(a); limit > 0 {
+			return min(budget, limit)
+		}
+	}
+	return budget
+}
+
 // GetOpenAIBaseURL 解析 OpenAI 协议族账号的上游 base_url。
 // 适用 openai、国产 OpenAI 兼容供应商（kimi/zhipu/deepseek）、OpenCode Go 与
 // Ollama Cloud；grok 走 GetGrokBaseURL，此处对 grok 返回 "" 以保持原有行为。
