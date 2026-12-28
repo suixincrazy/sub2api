@@ -765,8 +765,8 @@ func (s *OpenAIGatewayService) forwardOnce(ctx context.Context, c *gin.Context, 
 	}
 	// Codex often omits a limit. Some Responses providers then allow only 4096
 	// tokens, including reasoning. Leave explicit limits and their aliases alone.
-	if !isCompactRequest && requestView.MaxOutputTokens.Type == gjson.Null &&
-		requestView.MaxTokens.Type == gjson.Null && !requestView.HasMaxCompletionTokens {
+	if !isCompactRequest && !requestView.MaxOutputTokens.Exists() &&
+		!requestView.MaxTokens.Exists() && !requestView.HasMaxCompletionTokens {
 		if budget := account.defaultResponsesMaxOutputTokens(); budget > 0 {
 			markPatchSet("max_output_tokens", budget)
 		}

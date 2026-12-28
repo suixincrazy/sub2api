@@ -114,7 +114,7 @@ func TestForwardResponsesAPIKeyDefaultMaxOutputTokens(t *testing.T) {
 		{name: "other client", configured: json.Number("12288"), want: "12288", nonCodex: true},
 		{name: "client requests less", configured: 8192, fields: `,"max_output_tokens":32`, want: "32"},
 		{name: "client requests more", configured: 8192, fields: `,"max_output_tokens":16384`, want: "16384"},
-		{name: "null has no limit", configured: 8192, fields: `,"max_output_tokens":null`, want: "8192"},
+		{name: "explicit null is preserved", configured: 8192, fields: `,"max_output_tokens":null`, want: "null"},
 		{name: "legacy limit", configured: 8192, fields: `,"max_tokens":1024`, want: "1024", nonCodex: true},
 		{name: "completion limit prevents a second limit", configured: 8192, fields: `,"max_completion_tokens":1024`},
 		{name: "provider cap applies to default", configured: 8192, ollama: true, want: "4096"},
