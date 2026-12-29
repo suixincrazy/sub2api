@@ -180,7 +180,10 @@ func (s *AccountTestService) testCNProviderAdaptiveResponsesConnection(c *gin.Co
 	// do not need the OpenAI probe's synthetic instructions.
 	delete(payload, "instructions")
 	applyKeepalivePayload(c, payload, "responses", false)
-	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes, err := marshalResponsesTestPayload(account, payload)
+	if err != nil {
+		return s.sendErrorAndEnd(c, "Failed to create Responses test payload")
+	}
 	payloadBytes, payloadErr := normalizeDeepSeekResponsesRequestBody(account, payloadBytes)
 	if payloadErr != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Adaptive Responses payload rejected: %s", payloadErr.Error()))

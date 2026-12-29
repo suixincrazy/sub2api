@@ -112,6 +112,58 @@ func TestAccountTestRequestShape(t *testing.T) {
 	}
 }
 
+func TestAccountTestResponsesLiteHeaderOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, mode            string
+		enabled, keepalive, wantLite bool
+	}{
+		{"default", "true", AccountTestModeDefault, true, false, true},
+		{"keepalive", "TRUE", AccountTestModeDefault, true, true, true},
+		{"compact", "true", AccountTestModeCompact, true, false, true},
+		{"disabled", "true", AccountTestModeDefault, false, false, false},
+		{"false", "false", AccountTestModeDefault, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{
+				ID: 971, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"api_key": "test", "base_url": "https://upstream.example",
+					credKeyHeaderOverrideEnabled: tc.enabled,
+					credKeyHeaderOverrides:       map[string]any{responsesLiteHeader: tc.value},
+				},
+				Extra: map[string]any{openai_compat.ExtraKeyResponsesSupported: true},
+			}
+			response := adaptiveCNResponsesTestResponse()
+			if tc.mode == AccountTestModeCompact {
+				response.Body = io.NopCloser(strings.NewReader(compactProbeSSESuccessBody))
+			}
+			svc, up := adaptiveCNAccountTestService(account, response)
+			c, _ := newTestContext()
+			if tc.keepalive {
+				c.Set(accountKeepaliveContextKey, &accountKeepaliveState{})
+			}
+			require.NoError(t, svc.TestAccountConnection(c, account.ID, "gpt-6.3-astra", "", tc.mode))
+			require.Equal(t, tc.wantLite, isOpenAIResponsesLiteHeader(getHeaderRaw(up.lastReq.Header, responsesLiteHeaderKey)))
+			body := gjson.ParseBytes(up.lastBody)
+			if tc.wantLite {
+				require.Equal(t, "all_turns", body.Get("reasoning.context").String())
+				require.Equal(t, gjson.False, body.Get("parallel_tool_calls").Type)
+			} else {
+				require.False(t, body.Get("reasoning.context").Exists())
+			}
+			switch {
+			case tc.keepalive:
+				require.Equal(t, "low", body.Get("reasoning.effort").String())
+			case tc.mode == AccountTestModeCompact:
+				require.Equal(t, "compaction_trigger", body.Get("input.1.type").String())
+			default:
+				require.Equal(t, "medium", body.Get("reasoning.effort").String())
+				require.Equal(t, "auto", body.Get("reasoning.summary").String())
+			}
+		})
+	}
+}
+
 func TestAccountTestClaudeDoesNotReportSuccessForEmptyOrTruncatedStream(t *testing.T) {
 	for _, body := range []string{"", "<html>gateway error</html>", "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"partial\"}}\n\n"} {
 		c, recorder := newTestContext()

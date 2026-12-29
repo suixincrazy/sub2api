@@ -1094,7 +1094,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		payload = createOpenAIClientTestPayload(upstreamTestModelID, isOAuth, prompt)
 	}
 	applyKeepalivePayload(c, payload, "responses", isOAuth)
-	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes, err := marshalResponsesTestPayload(credentialAccount, payload)
+	if err != nil {
+		return s.sendErrorAndEnd(c, "Failed to create Responses test payload")
+	}
 
 	// Send test_start event once. A task-invalid Agent Identity response may
 	// restart this probe after registering a replacement task.
@@ -2458,7 +2461,10 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	if isOAuth {
 		testModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
-	payloadBytes, _ := json.Marshal(createOpenAICompactProbePayload(testModelID, isOAuth))
+	payloadBytes, err := marshalResponsesTestPayload(account, createOpenAICompactProbePayload(testModelID, isOAuth))
+	if err != nil {
+		return s.sendErrorAndEnd(c, "Failed to create Responses test payload")
+	}
 	if !agentIdentityTaskRecoveryWasTried(ctx) {
 		s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 	}

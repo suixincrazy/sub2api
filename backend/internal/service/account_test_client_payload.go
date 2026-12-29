@@ -46,6 +46,18 @@ func accountTestOpenAITools(chatCompletions bool) []map[string]any {
 	return tools
 }
 
+// Probes have no incoming Lite header. Honor the account override after any
+// keepalive changes to reasoning, before serializing the body for retries.
+func marshalResponsesTestPayload(account *Account, payload map[string]any) ([]byte, error) {
+	if lite, _ := account.HeaderOverrideValue(responsesLiteHeaderKey); isOpenAIResponsesLiteHeader(lite) {
+		if _, err := ensureOpenAIResponsesLiteReasoningContext(payload); err != nil {
+			return nil, err
+		}
+		payload["parallel_tool_calls"] = false
+	}
+	return json.Marshal(payload)
+}
+
 // Keep the lightweight quota probe's payload unchanged; only interactive and
 // scheduled account tests use the client tool declarations.
 //
