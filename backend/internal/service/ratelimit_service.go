@@ -339,6 +339,10 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	}) {
 		return false
 	}
+	if isExplicitQuotaExhausted429(statusCode, responseBody) {
+		s.handleAuthError(ctx, account, upstreamQuotaExhaustedMessage)
+		return true
+	}
 	exhausted429 := statusCode == http.StatusTooManyRequests && upstream429RetryExhausted(ctx, account)
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；

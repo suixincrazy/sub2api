@@ -5,13 +5,36 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const upstream429MaxRetries = 6
+
+const upstreamQuotaExhaustedMessage = "上游额度已用完 (429)"
+
+// Only an explicit upstream error message warrants disabling scheduling.
+// Do not match echoed request fields or infer exhaustion from a 429 code.
+func isExplicitQuotaExhausted429(status int, body []byte) bool {
+	if status != http.StatusTooManyRequests {
+		return false
+	}
+	const marker = "额度已用完"
+	if !gjson.ValidBytes(body) {
+		return strings.Contains(string(body), marker)
+	}
+	for _, path := range []string{"error.message", "response.error.message", "message", "detail.message", "detail", "error"} {
+		msg := gjson.GetBytes(body, path)
+		if msg.Type == gjson.String && strings.TrimSpace(msg.Str) != "" {
+			return strings.Contains(msg.Str, marker)
+		}
+	}
+	return false
+}
 
 type upstream429RetryKey struct{}
 
@@ -147,7 +170,8 @@ func (state *upstream429RetryState) retry(ctx context.Context, c *gin.Context, a
 	retry, apply, headers := state.retries, state.apply, state.headers
 	// A relay can send a 429 long after accepting the stream. Apply its
 	// cooldown once and move on instead of replaying the same slow stream.
-	if retry == upstream429MaxRetries || failure.Reason == "stream_rate_limit" || failure.streamUsageLimitReached ||
+	if retry == upstream429MaxRetries || isExplicitQuotaExhausted429(failure.StatusCode, failure.ResponseBody) ||
+		failure.Reason == "stream_rate_limit" || failure.streamUsageLimitReached ||
 		(account.Platform == PlatformOpenAI && isOpenAIUsageLimitReachedError(failure.ResponseBody)) {
 		state.exhausted, state.applying = true, true
 		state.mu.Unlock()

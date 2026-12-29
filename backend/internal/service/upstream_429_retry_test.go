@@ -351,3 +351,61 @@ func TestForward429QuotaAndModelPoliciesAreDeferred(t *testing.T) {
 		})
 	}
 }
+
+func TestForward429ExplicitQuotaExhausted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		account := &Account{ID: 902, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+			Credentials: map[string]any{"api_key": "test", "base_url": "https://relay.example.com", "pool_mode": true},
+		}
+		repo := &rateLimitAccountRepoStub{}
+		cfg := deepSeekChatFallbackTestConfig()
+		rl := NewRateLimitService(repo, nil, cfg, nil, nil)
+		up := &retry429Upstream{t: t, repo: &anthropicWindowLimitRepo{}, accountID: account.ID, respond: func(_ int, _ *http.Request) *http.Response {
+			return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"30"}},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"API key 额度已用完","type":"rate_limit_error"}}`))}
+		}}
+		svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: up, rateLimitService: rl}
+		rl.SetAccountRuntimeBlocker(svc)
+		c, _ := newTransportFailoverTestContext(t)
+		_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","input":"hello","stream":false}`))
+		var failover *UpstreamFailoverError
+		require.ErrorAs(t, err, &failover)
+		require.Equal(t, http.StatusTooManyRequests, failover.StatusCode)
+		require.True(t, failover.ShouldRetryNextAccount())
+		require.False(t, failover.RetryableOnSameAccount)
+		require.Equal(t, 1, up.calls)
+		require.Equal(t, 1, repo.setErrorCalls)
+		require.Equal(t, account.ID, repo.lastErrorID)
+		require.Contains(t, repo.lastErrorMsg, "额度已用完")
+		require.Zero(t, repo.rateLimitedCalls)
+		require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	})
+}
+
+func TestExplicitQuota429State(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		disable bool
+	}{
+		{`{"message":"API key 额度已用完"}`, true},
+		{`{"error":{"message":"额度已用完，请充值"}}`, true},
+		{"API key 额度已用完", true},
+		{`{"error":{"code":"insufficient_quota","message":"rate limit exceeded"}}`, false},
+		{`{"message":"请求太快","input":"额度已用完"}`, false},
+		{`{"message":"请求频率过高"}`, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			repo := &rateLimitAccountRepoStub{}
+			account := &Account{ID: 903, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+			rl := NewRateLimitService(repo, nil, deepSeekChatFallbackTestConfig(), nil, nil)
+			disabled := rl.HandleUpstreamError(context.Background(), account, 429, http.Header{}, []byte(tc.body))
+			require.Equal(t, tc.disable, disabled)
+			require.Equal(t, tc.disable, repo.setErrorCalls == 1)
+			require.Equal(t, !tc.disable, repo.rateLimitedCalls == 1)
+			panelRepo := &rateLimitAccountRepoStub{}
+			panel := &AccountTestService{accountRepo: panelRepo}
+			panel.reconcileOpenAI429State(context.Background(), account, nil, []byte(tc.body))
+			require.Equal(t, tc.disable, panelRepo.setErrorCalls == 1)
+		})
+	}
+}

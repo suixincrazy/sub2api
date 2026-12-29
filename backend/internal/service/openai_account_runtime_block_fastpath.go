@@ -142,6 +142,13 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
+	if s != nil && account != nil && isExplicitQuotaExhausted429(statusCode, responseBody) {
+		if s.rateLimitService != nil {
+			s.rateLimitService.handleAuthError(stateCtx, account, upstreamQuotaExhaustedMessage)
+		}
+		s.BlockAccountScheduling(account, time.Time{}, "quota_exhausted")
+		return true
+	}
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
 		message := "OpenAI upstream account or workspace is unavailable"
 		if upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(responseBody)); upstreamMsg != "" {

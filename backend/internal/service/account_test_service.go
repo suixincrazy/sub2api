@@ -2579,6 +2579,10 @@ func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, accoun
 		return
 	}
 
+	if isExplicitQuotaExhausted429(http.StatusTooManyRequests, body) {
+		_ = s.accountRepo.SetError(ctx, account.ID, upstreamQuotaExhaustedMessage)
+		return
+	}
 	persistOpenAI429PlanType(ctx, s.accountRepo, account, body)
 
 	var resetAt *time.Time

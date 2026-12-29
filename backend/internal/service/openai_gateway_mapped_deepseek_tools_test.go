@@ -197,3 +197,30 @@ func TestMappedDeepSeekCodexTools_WSContinuationWithAdditionalToolsPreservesInhe
 	require.True(t, mapping2.CustomTools["functions__exec"])
 }
 
+func TestMappedDeepSeekToolImageDetail(t *testing.T) {
+	for _, kind := range []string{"function", "custom_tool"} {
+		t.Run(kind, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-6.2-sol","stream":false,"store":false,"input":[
+				{"role":"user","content":[{"type":"input_text","text":"inspect"}]},
+				{"type":"` + kind + `_call_output","call_id":"call_img","output":[
+					{"type":"input_image","image_url":"data:image/png;base64,AQID"},
+					{"type":"input_image","image_url":"data:image/png;base64,BAUG","detail":"original"},
+					{"type":"input_text","text":"done"}]}]}`)
+			account := openaiMappedDeepSeekResponsesImageAccount()
+			account.Credentials["base_url"] = "https://relay.example.com"
+			account.Credentials["model_mapping"] = map[string]any{"gpt-6.2-sol": "deepseek-ai/DeepSeek-V4.1-Flash-1214"}
+			up := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"id":"resp_img","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":2}}`)),
+			}}
+			svc := &OpenAIGatewayService{cfg: deepSeekChatFallbackTestConfig(), httpUpstream: up}
+			_, err := svc.Forward(context.Background(), newDeepSeekChatFallbackContext(t, body), account, body)
+			require.NoError(t, err)
+			output := gjson.GetBytes(up.lastBody, "input.1.output")
+			require.Equal(t, "auto", output.Get("0.detail").String())
+			require.Equal(t, deepSeekInputImageDataURI, output.Get("0.image_url").String())
+			require.Equal(t, "original", output.Get("1.detail").String())
+			require.False(t, output.Get("2.detail").Exists())
+		})
+	}
+}
