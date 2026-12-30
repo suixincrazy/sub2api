@@ -140,7 +140,9 @@ func TestForwardResponsesAPIKeyDefaultMaxOutputTokens(t *testing.T) {
 				path += "/compact"
 			}
 			body := []byte(`{"model":"gpt-6.2-sol","stream":true,"input":[{"role":"user","content":"hello"}]` + tc.fields + `}`)
-			c := adaptiveProtocolTestContext(path, body)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
 			if !tc.nonCodex {
 				c.Request.Header.Set("User-Agent", CodexCanonicalUserAgent())
 				c.Request.Header.Set(responsesLiteHeader, "true")
