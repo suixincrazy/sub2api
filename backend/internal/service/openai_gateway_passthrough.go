@@ -49,7 +49,7 @@ func adaptDeepSeekCodexTools(body []byte) ([]byte, apicompat.ResponsesClientTool
 func adaptDeepSeekCodexToolsWithHistory(body []byte, inherited apicompat.ResponsesClientToolMapping, tools []any) ([]byte, apicompat.ResponsesClientToolMapping, error) {
 	var empty apicompat.ResponsesClientToolMapping
 	if !hasResponsesClientToolMapping(inherited) && !bytes.Contains(body, []byte("additional_tools")) && !bytes.Contains(body, []byte("namespace")) &&
-		!bytes.Contains(body, []byte("input_image")) && !needsOpenAIResponsesClientToolAdaptation(body) {
+		!needsOpenAIResponsesClientToolAdaptation(body) {
 		return body, empty, nil
 	}
 	var req map[string]any
@@ -71,36 +71,11 @@ func adaptDeepSeekCodexToolsWithHistory(body []byte, inherited apicompat.Respons
 	if len(supersededNamespaceTools) > 0 && rewriteSupersededDeepSeekToolHistory(req["input"], supersededNamespaceTools) {
 		changed = true
 	}
-	if defaultDeepSeekToolImageDetail(req["input"]) {
-		changed = true
-	}
 	if !lifted && !changed {
 		return body, mapping, nil
 	}
 	encoded, err := marshalOpenAIUpstreamJSON(req)
 	return encoded, mapping, err
-}
-
-// Some DeepSeek relays require detail on tool images even though they accept
-// ordinary user images without it. Preserve explicit values, including original.
-func defaultDeepSeekToolImageDetail(input any) bool {
-	items, _ := input.([]any)
-	changed := false
-	for _, raw := range items {
-		item, _ := raw.(map[string]any)
-		if item["type"] != "function_call_output" && item["type"] != "custom_tool_call_output" {
-			continue
-		}
-		output, _ := item["output"].([]any)
-		for _, part := range output {
-			image, _ := part.(map[string]any)
-			if image["type"] == "input_image" && (image["detail"] == nil || image["detail"] == "") {
-				image["detail"] = "auto"
-				changed = true
-			}
-		}
-	}
-	return changed
 }
 
 type supersededNamespaceChild struct {

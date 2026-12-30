@@ -585,7 +585,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			}
 			delete(mediaByCallID, callID)
 
-			outputText, media, rewritten := extractToolOutputMedia(outputRaw)
+			outputText, media, rewritten := extractToolOutputMedia(outputRaw, false)
 			if rewritten {
 				if callID != "" {
 					mediaByCallID[callID] = media
@@ -746,7 +746,7 @@ func AgentMessageText(raw json.RawMessage) string {
 // extractToolOutputMedia rewrites only recognized image nodes. Media-free
 // outputs return rewritten=false so the caller can preserve their original
 // bytes and prompt-cache prefix.
-func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatContentPart, bool) {
+func extractToolOutputMedia(outputRaw json.RawMessage, preserveImageDetail bool) (string, []ChatContentPart, bool) {
 	outputRaw = bytesTrimSpace(outputRaw)
 	if len(outputRaw) == 0 || string(outputRaw) == "null" {
 		return "", nil, false
@@ -762,7 +762,7 @@ func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatContentPar
 		if !ok {
 			return "", nil, false
 		}
-		rewritten, media, changed := rewriteToolOutputMediaValue(nested)
+		rewritten, media, changed := rewriteToolOutputMediaValue(nested, preserveImageDetail)
 		if !changed {
 			return "", nil, false
 		}
@@ -777,7 +777,7 @@ func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatContentPar
 	if !ok {
 		return "", nil, false
 	}
-	rewritten, media, changed := rewriteToolOutputMediaValue(value)
+	rewritten, media, changed := rewriteToolOutputMediaValue(value, preserveImageDetail)
 	if !changed {
 		return "", nil, false
 	}
@@ -801,13 +801,13 @@ func decodeToolOutputJSON(raw []byte) (any, bool) {
 	return value, true
 }
 
-func rewriteToolOutputMediaValue(value any) (any, []ChatContentPart, bool) {
+func rewriteToolOutputMediaValue(value any, preserveImageDetail bool) (any, []ChatContentPart, bool) {
 	switch typed := value.(type) {
 	case []any:
 		var media []ChatContentPart
 		changed := false
 		for i, item := range typed {
-			rewritten, itemMedia, itemChanged := rewriteToolOutputMediaValue(item)
+			rewritten, itemMedia, itemChanged := rewriteToolOutputMediaValue(item, preserveImageDetail)
 			if !itemChanged {
 				continue
 			}
@@ -818,17 +818,21 @@ func rewriteToolOutputMediaValue(value any) (any, []ChatContentPart, bool) {
 		return typed, media, changed
 	case map[string]any:
 		if imageURL, ok := recognizedToolOutputImageURL(typed); ok {
+			image := toolOutputImagePart(imageURL)
+			if preserveImageDetail {
+				image.ImageURL.Detail, _ = typed["detail"].(string)
+			}
 			return map[string]any{
 				"type": "input_text",
 				"text": toolOutputMediaMarker,
-			}, []ChatContentPart{toolOutputImagePart(imageURL)}, true
+			}, []ChatContentPart{image}, true
 		}
 
 		content, ok := typed["content"]
 		if !ok {
 			return typed, nil, false
 		}
-		rewritten, media, changed := rewriteToolOutputMediaValue(content)
+		rewritten, media, changed := rewriteToolOutputMediaValue(content, preserveImageDetail)
 		if !changed {
 			return typed, nil, false
 		}

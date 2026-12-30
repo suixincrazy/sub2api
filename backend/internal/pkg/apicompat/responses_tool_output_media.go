@@ -9,6 +9,7 @@ import (
 type responsesToolOutputMedia struct {
 	callID   string
 	imageURL string
+	detail   string
 }
 
 // LiftResponsesToolOutputMedia moves image parts out of Responses tool outputs
@@ -16,7 +17,7 @@ type responsesToolOutputMedia struct {
 // DeepSeek accept function_call_output.output as a string, but Codex view_image
 // returns an array containing input_image. Keeping the image inside the tool
 // output makes the upstream report "No tool output found for tool call ...".
-func LiftResponsesToolOutputMedia(input any) (any, bool) {
+func LiftResponsesToolOutputMedia(input any, preserveImageDetail bool) (any, bool) {
 	items, ok := input.([]any)
 	if !ok {
 		return input, false
@@ -49,7 +50,7 @@ func LiftResponsesToolOutputMedia(input any) (any, bool) {
 				break
 			}
 			if isResponsesToolOutputItem(item) {
-				rewrittenItem, media, didRewrite := liftResponsesToolOutputMediaItem(item)
+				rewrittenItem, media, didRewrite := liftResponsesToolOutputMediaItem(item, preserveImageDetail)
 				if didRewrite {
 					batchChanged = true
 					pending = append(pending, media...)
@@ -85,7 +86,7 @@ func LiftResponsesToolOutputMedia(input any) (any, bool) {
 	return rewritten, true
 }
 
-func liftResponsesToolOutputMediaItem(item map[string]any) (any, []responsesToolOutputMedia, bool) {
+func liftResponsesToolOutputMediaItem(item map[string]any, preserveImageDetail bool) (any, []responsesToolOutputMedia, bool) {
 	output, exists := item["output"]
 	if !exists {
 		return item, nil, false
@@ -95,7 +96,7 @@ func liftResponsesToolOutputMediaItem(item map[string]any) (any, []responsesTool
 		return item, nil, false
 	}
 
-	outputText, media, didRewrite := extractToolOutputMedia(outputRaw)
+	outputText, media, didRewrite := extractToolOutputMedia(outputRaw, preserveImageDetail)
 	if !didRewrite {
 		return item, nil, false
 	}
@@ -114,6 +115,7 @@ func liftResponsesToolOutputMediaItem(item map[string]any) (any, []responsesTool
 		lifted = append(lifted, responsesToolOutputMedia{
 			callID:   callID,
 			imageURL: imageURL,
+			detail:   part.ImageURL.Detail,
 		})
 	}
 	return item, lifted, true
@@ -134,10 +136,14 @@ func buildResponsesToolOutputMediaMessage(pending []responsesToolOutputMedia) ma
 			})
 			lastCallID = media.callID
 		}
-		content = append(content, map[string]any{
+		image := map[string]any{
 			"type":      "input_image",
 			"image_url": media.imageURL,
-		})
+		}
+		if media.detail != "" {
+			image["detail"] = media.detail
+		}
+		content = append(content, image)
 	}
 
 	return map[string]any{

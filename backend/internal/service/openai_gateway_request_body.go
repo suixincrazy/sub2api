@@ -256,7 +256,7 @@ func deleteOpenAIResponsesNoneReasoningEffortFromObject(account *Account, body m
 //
 // DeepSeek 另需把兼容格式的图片输入归一化为官方 image_url 字段；openai
 // 平台但 base_url 指向 api.deepseek.com 的映射账号同样走这条出站改写。
-// 非 CN / 非 DeepSeek 上游原样返回。
+// Kimi / DeepSeek 兼容中转按最终模型补图片 detail，不启用原生端点的其他改写。
 //
 // 请求体携带非 null 的 conversation 时返回 *openAIResponsesStatelessFieldError
 // 且不改写 body：一律 400 是产品选择——显式失败优于静默丢上下文——不是该用法
@@ -274,7 +274,9 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) ([]byt
 	}
 	applyStateless := account.UsesNativeCNResponses()
 	applyImages := shouldAliasDeepSeekResponsesInputImages(account)
-	if !applyStateless && !applyImages {
+	normalizeNative := applyStateless || applyImages
+	defaultDetail := applyImages || account.IsKimi() || relayRequiresResponsesImageDetail(account, body)
+	if !normalizeNative && !defaultDetail {
 		return body, nil
 	}
 	if applyStateless && gjson.GetBytes(body, "conversation").Type != gjson.Null {
@@ -303,26 +305,66 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) ([]byt
 	}
 
 	changed := false
-	if liftedInput, lifted := apicompat.LiftResponsesToolOutputMedia(input); lifted {
-		requestBody["input"] = liftedInput
-		input = liftedInput
-		changed = true
+	if normalizeNative {
+		if liftedInput, lifted := apicompat.LiftResponsesToolOutputMedia(input, defaultDetail); lifted {
+			input = liftedInput
+			changed = true
+		}
 	}
 	if applyImages {
 		if aliased, aliasedChanged := aliasDeepSeekResponsesInputImages(input); aliasedChanged {
-			requestBody["input"] = aliased
+			input = aliased
 			changed = true
 		}
+	}
+	if defaultDetail && defaultResponsesImageDetail(input) {
+		changed = true
 	}
 	if !changed {
 		return normalized, nil
 	}
+	requestBody["input"] = input
 	rebuilt, err := marshalOpenAIUpstreamJSON(requestBody)
 	if err != nil {
 		return normalized, nil
 	}
 	normalized = rebuilt
 	return normalized, nil
+}
+
+func relayRequiresResponsesImageDetail(account *Account, body []byte) bool {
+	if !account.IsOpenAIApiKey() {
+		return false
+	}
+	model := gjson.GetBytes(body, "model").String()
+	platform, _ := DetectModelPlatform(lastOpenAIModelSegment(model))
+	return (platform == PlatformKimi || isDeepSeekToolTarget(model)) &&
+		!isOfficialOpenAIModelsBaseURL(account.GetOpenAIBaseURL()) && openAIRequestBodyMayContainInputImageToken(body)
+}
+
+// Codex Responses Lite omits detail even on replayed screenshots. Only touch
+// image parts in the message or tool result, never arbitrary tool arguments.
+func defaultResponsesImageDetail(input any) bool {
+	items, _ := asDeepSeekResponsesSlice(input)
+	changed := false
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		var parts []any
+		switch item["type"] {
+		case nil, "", "message":
+			parts, _ = asDeepSeekResponsesSlice(item["content"])
+		case "function_call_output", "custom_tool_call_output":
+			parts, _ = asDeepSeekResponsesSlice(item["output"])
+		}
+		for _, part := range parts {
+			image, _ := part.(map[string]any)
+			if image["type"] == "input_image" && (image["detail"] == nil || image["detail"] == "") {
+				image["detail"] = "auto"
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // openAIResponsesStatelessFieldError 标记请求体携带无状态 Responses 端点不支持

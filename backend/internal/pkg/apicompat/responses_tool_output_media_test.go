@@ -14,7 +14,7 @@ func TestLiftResponsesToolOutputMedia(t *testing.T) {
 		{"type":"function_call_output","call_id":"call_image","output":[{"type":"input_image","image_url":"data:image/png;base64,AQID"}]}
 	]`), &input))
 
-	lifted, changed := LiftResponsesToolOutputMedia(input)
+	lifted, changed := LiftResponsesToolOutputMedia(input, false)
 	require.True(t, changed)
 
 	items, ok := lifted.([]any)
@@ -51,7 +51,7 @@ func TestLiftResponsesToolOutputMediaLeavesPlainOutputUntouched(t *testing.T) {
 		},
 	}
 
-	lifted, changed := LiftResponsesToolOutputMedia(input)
+	lifted, changed := LiftResponsesToolOutputMedia(input, false)
 	require.False(t, changed)
 	require.Equal(t, input, lifted)
 }
@@ -70,7 +70,7 @@ func TestLiftResponsesToolOutputMediaKeepsParallelBatchContiguous(t *testing.T) 
 		{"type":"message","role":"developer","content":[{"type":"input_text","text":"resized C"}]}
 	]`), &input))
 
-	lifted, changed := LiftResponsesToolOutputMedia(input)
+	lifted, changed := LiftResponsesToolOutputMedia(input, false)
 	require.True(t, changed)
 
 	items, ok := lifted.([]any)
