@@ -3138,6 +3138,8 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 									collectedTextParts = append(collectedTextParts, text)
 								}
 							}
+						} else {
+							mergeGeminiFrameWithoutParts(lastWithParts, parsed)
 						}
 					}
 				}
@@ -3157,21 +3159,10 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 
 func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) map[string]any {
 	if lastWithParts != nil {
-		if last != nil {
-			// Preserve trailing finishReason / promptFeedback from a part-less final SSE frame.
-			if extractGeminiFinishReason(lastWithParts) == "" {
-				if trailingFR := extractGeminiFinishReason(last); trailingFR != "" {
-					if cands, ok := lastWithParts["candidates"].([]any); ok && len(cands) > 0 {
-						if cand, ok := cands[0].(map[string]any); ok {
-							cand["finishReason"] = trailingFR
-						}
-					}
-				}
-			}
-			if extractGeminiPromptBlockReason(lastWithParts) == "" {
-				if pf, ok := last["promptFeedback"]; ok && pf != nil {
-					lastWithParts["promptFeedback"] = pf
-				}
+		// Candidate metadata is merged per frame. Prompt feedback belongs to the whole request.
+		if extractGeminiPromptBlockReason(lastWithParts) == "" {
+			if pf := last["promptFeedback"]; pf != nil {
+				lastWithParts["promptFeedback"] = pf
 			}
 		}
 		return lastWithParts
@@ -3180,6 +3171,33 @@ func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) 
 		return last
 	}
 	return map[string]any{}
+}
+
+// mergeGeminiFrameWithoutParts copies the finish reason and the other candidate
+// fields of a frame without parts into the last frame with parts. With several
+// candidates the collected text can mix them, so neither frame may have them.
+func mergeGeminiFrameWithoutParts(answer, frame map[string]any) {
+	to, from := soleGeminiCandidate(answer), soleGeminiCandidate(frame)
+	if to == nil {
+		return
+	}
+	for key, value := range from {
+		if value != nil && key != "content" && key != "groundingMetadata" {
+			to[key] = value
+		}
+	}
+}
+
+func soleGeminiCandidate(frame map[string]any) map[string]any {
+	candidates, _ := frame["candidates"].([]any)
+	if len(candidates) != 1 {
+		return nil
+	}
+	candidate, _ := candidates[0].(map[string]any)
+	if index, _ := candidate["index"].(float64); index != 0 {
+		return nil
+	}
+	return candidate
 }
 
 // mergeCollectedTextParts merges all collected text chunks into the final response.

@@ -523,4 +523,14 @@ func TestCollectGeminiSSEObserved_PreservesTerminalSignalAndText(t *testing.T) {
 	aggregated, err := json.Marshal(collected)
 	require.NoError(t, err)
 	require.Contains(t, string(aggregated), "hello world")
+	require.Contains(t, string(aggregated), "PROHIBITED_CONTENT")
+}
+
+func TestCollectGeminiSSE_TrailingPromptFeedbackIsIndependentOfCandidate(t *testing.T) {
+	sse := `data: {"candidates":[{"content":{"parts":[{"text":"first"}]}}]}` + "\n\n" +
+		`data: {"candidates":[{"index":1,"finishReason":"STOP"}],"promptFeedback":{"blockReason":"SAFETY"}}` + "\n\n"
+	collected, _, err := collectGeminiSSE(nil, strings.NewReader(sse), false)
+	require.NoError(t, err)
+	require.Equal(t, "SAFETY", extractGeminiPromptBlockReason(collected))
+	require.Empty(t, extractGeminiFinishReason(collected))
 }

@@ -680,6 +680,8 @@ func (s *HTTPUpstreamSuite) TestGeminiProfileUsesBoundedHeaderTimeout() {
 	require.True(s.T(), ok, "expected *http.Transport")
 	require.Equal(s.T(), 120*time.Second, transport.ResponseHeaderTimeout)
 	require.Equal(s.T(), upstreamProtocolModeGemini, entry.protocolMode)
+	require.True(s.T(), transport.ForceAttemptHTTP2)
+	require.True(s.T(), transport.Protocols.HTTP2(), "Gemini should run long-stream PING checks with its own header timeout")
 
 	s.cfg.Gateway.GeminiResponseHeaderTimeout = 90
 	svc2 := s.newService()

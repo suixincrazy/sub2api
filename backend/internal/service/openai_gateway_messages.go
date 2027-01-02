@@ -27,6 +27,7 @@ func convertOpenAIMessagesToResponses(account *Account, req *apicompat.Anthropic
 	out, err := apicompat.AnthropicToResponsesWithOptions(req, apicompat.AnthropicToResponsesOptions{
 		MinOutputTokens:                minOutputTokens,
 		DeferReasoningEffortValidation: true,
+		FunctionToolChoiceOnly:         account != nil && account.Platform == PlatformGrok,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to responses: %w", err)
