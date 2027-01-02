@@ -88,18 +88,28 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	}
 
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return req
-	}
-	if _, err = zw.Write(raw); err != nil {
-		return req
-	}
-	if err = zw.Close(); err != nil {
-		return req
-	}
-	if buf.Len() >= len(raw)*9/10 {
-		return req // not worth the CPU: forward the original JSON
+	level := gzip.BestSpeed
+	for {
+		zw, err := gzip.NewWriterLevel(&buf, level)
+		if err != nil {
+			return req
+		}
+		if _, err = zw.Write(raw); err != nil {
+			return req
+		}
+		if err = zw.Close(); err != nil {
+			return req
+		}
+		if buf.Len() < len(raw)*9/10 {
+			break
+		}
+		if level == gzip.HuffmanOnly {
+			return req
+		}
+		// BestSpeed may store base64-heavy blocks verbatim when it finds no
+		// matches. Huffman coding can still exploit their small alphabet.
+		buf.Reset()
+		level = gzip.HuffmanOnly
 	}
 
 	out := req.Clone(req.Context())
@@ -119,6 +129,7 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 
 	slog.Info("upstream_request_gzip_compressed",
 		"host", req.URL.Host,
+		"gzip_level", level,
 		"raw_bytes", len(raw),
 		"wire_bytes", buf.Len(),
 	)

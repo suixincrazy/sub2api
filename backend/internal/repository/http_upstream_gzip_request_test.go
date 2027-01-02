@@ -3,7 +3,9 @@ package repository
 import (
 	"compress/gzip"
 	"crypto/rand"
+	"encoding/base64"
 	"io"
+	mathrand "math/rand"
 	"net/http"
 	"strings"
 	"testing"
@@ -71,6 +73,31 @@ func TestGzipUpstreamRequestBodyCompresses(t *testing.T) {
 	}
 	if got := gunzipTestBody(t, replay); got != body {
 		t.Fatal("GetBody does not replay the original JSON")
+	}
+}
+
+func TestGzipUpstreamRequestBodyBase64(t *testing.T) {
+	// High-entropy attachments have few repeated strings, but base64 still
+	// uses only 64 symbols. They should shrink without changing the JSON.
+	data := make([]byte, 384<<10)
+	if _, err := mathrand.New(mathrand.NewSource(532)).Read(data); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"input":[{"type":"input_image","image_url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(data) + `"}]}`
+	req := newGzipJSONRequest(t, "upstream.example", body)
+	out := newGzipTestService("upstream.example").gzipUpstreamRequestBody(req)
+	if out.Header.Get("Content-Encoding") != "gzip" || out.ContentLength >= int64(len(body)*9/10) {
+		t.Fatalf("base64 JSON not reduced: input=%d, wire=%d", len(body), out.ContentLength)
+	}
+	if got := gunzipTestBody(t, out.Body); got != body {
+		t.Fatal("decoded attachment differs from original JSON")
+	}
+	replay, err := out.GetBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gunzipTestBody(t, replay); got != body {
+		t.Fatal("replay changed the encoded attachment")
 	}
 }
 
